@@ -1,49 +1,172 @@
 <!doctype html>
-<html>
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <title>Kokoro Reader</title>
     <style>
       :root { color-scheme: light dark; }
-      body { font: 13px -apple-system, system-ui, sans-serif; width: 280px; padding: 14px; margin: 0; }
-      h1 { font-size: 14px; margin: 0 0 12px; }
-      label { display: block; margin: 10px 0 4px; color: #666; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
-      select, button, input[type=range] { width: 100%; box-sizing: border-box; font-size: 13px; }
-      select, button { padding: 7px 9px; border-radius: 6px; border: 1px solid #ccc; background: #fff; cursor: pointer; }
-      button.primary { background: #2563eb; color: #fff; border-color: #2563eb; }
-      button.primary:hover { background: #1d4ed8; }
-      .row { display: flex; gap: 6px; margin-top: 8px; }
-      .row button { flex: 1; }
-      .speed-row { display: flex; align-items: center; gap: 8px; }
-      .speed-row span { font-variant-numeric: tabular-nums; min-width: 36px; text-align: right; color: #666; }
-      .hint { color: #888; font-size: 11px; margin-top: 12px; line-height: 1.45; }
-      kbd { background: #eee; padding: 1px 4px; border-radius: 3px; font-size: 10.5px; }
+      * { box-sizing: border-box; }
+      body {
+        font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+        width: 300px; margin: 0; padding: 0;
+        background: #ffffff; color: #0f172a;
+      }
+      @media (prefers-color-scheme: dark) {
+        body { background: #0f172a; color: #f1f5f9; }
+      }
+      .header {
+        padding: 14px 16px 10px;
+        background: linear-gradient(135deg, #2563eb 0%, #7c3aed 100%);
+        color: #fff;
+        position: relative; overflow: hidden;
+      }
+      .header::after {
+        content: ""; position: absolute; inset: 0;
+        background: radial-gradient(circle at 80% -30%, rgba(255,255,255,0.25), transparent 60%);
+        pointer-events: none;
+      }
+      .title { font: 700 14px/1.2 -apple-system, system-ui, sans-serif; margin: 0 0 4px; position: relative; }
+      .subtitle { font: 11px/1.2 -apple-system, system-ui, sans-serif; opacity: 0.85; position: relative; }
+      .status {
+        display: inline-flex; align-items: center; gap: 6px;
+        margin-top: 8px;
+        padding: 3px 8px; border-radius: 999px;
+        background: rgba(255,255,255,0.18);
+        font: 600 10px/1 -apple-system, system-ui, sans-serif;
+        text-transform: uppercase; letter-spacing: 0.06em;
+        position: relative;
+      }
+      .status .dot { width: 6px; height: 6px; border-radius: 50%; background: #fff; }
+      .status.idle .dot { background: #cbd5e1; }
+      .status.loading .dot { background: #fbbf24; animation: pulse 1.2s infinite; }
+      .status.playing .dot { background: #4ade80; animation: pulse 1.2s infinite; }
+      .status.error .dot { background: #f87171; }
+      @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+      .body { padding: 14px 16px 16px; }
+      .field { margin-bottom: 12px; }
+      .label {
+        display: flex; align-items: center; justify-content: space-between;
+        font: 600 10px/1 -apple-system, system-ui, sans-serif;
+        text-transform: uppercase; letter-spacing: 0.06em;
+        color: #64748b; margin-bottom: 6px;
+      }
+      @media (prefers-color-scheme: dark) { .label { color: #94a3b8; } }
+
+      select, button, input[type=range] {
+        font: 13px -apple-system, system-ui, sans-serif;
+        width: 100%; outline: none;
+      }
+      select {
+        padding: 8px 10px; border-radius: 8px;
+        border: 1px solid #e2e8f0; background: #fff; color: #0f172a;
+        appearance: none; -webkit-appearance: none;
+        background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'><path fill='%2364748b' d='M5 6L0 0h10z'/></svg>");
+        background-repeat: no-repeat; background-position: right 12px center;
+        padding-right: 28px; cursor: pointer;
+      }
+      @media (prefers-color-scheme: dark) {
+        select { background-color: #1e293b; color: #f1f5f9; border-color: #334155; }
+      }
+      select:focus { border-color: #2563eb; box-shadow: 0 0 0 3px rgba(37,99,235,0.12); }
+
+      input[type=range] {
+        -webkit-appearance: none; appearance: none;
+        width: 100%; height: 4px; border-radius: 999px;
+        background: linear-gradient(to right, #2563eb 0%, #2563eb var(--p,50%), #e2e8f0 var(--p,50%), #e2e8f0 100%);
+        cursor: pointer;
+      }
+      @media (prefers-color-scheme: dark) {
+        input[type=range] { background: linear-gradient(to right, #2563eb 0%, #2563eb var(--p,50%), #334155 var(--p,50%), #334155 100%); }
+      }
+      input[type=range]::-webkit-slider-thumb {
+        -webkit-appearance: none; appearance: none;
+        width: 14px; height: 14px; border-radius: 50%;
+        background: #fff; border: 2px solid #2563eb;
+        box-shadow: 0 1px 3px rgba(0,0,0,0.15); cursor: pointer;
+      }
+
+      .row { display: flex; gap: 6px; }
+      .row.spread > * { flex: 1; }
+
+      button {
+        padding: 8px 10px; border-radius: 8px; cursor: pointer;
+        border: 1px solid #e2e8f0; background: #fff; color: #0f172a;
+        font: 600 12px -apple-system, system-ui, sans-serif;
+        display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+        transition: all .15s ease;
+      }
+      button:hover { background: #f1f5f9; }
+      @media (prefers-color-scheme: dark) {
+        button { background: #1e293b; color: #f1f5f9; border-color: #334155; }
+        button:hover { background: #334155; }
+      }
+      button.primary {
+        background: linear-gradient(135deg, #2563eb 0%, #7c3aed 100%);
+        color: #fff; border: 0;
+        box-shadow: 0 4px 12px rgba(37,99,235,0.25);
+      }
+      button.primary:hover { transform: translateY(-1px); box-shadow: 0 6px 16px rgba(37,99,235,0.32); }
+      button.icon { width: 36px; flex: 0 0 36px; padding: 0; }
+
+      .speed-display {
+        font-variant-numeric: tabular-nums;
+        font-size: 11px; color: #64748b;
+      }
+      @media (prefers-color-scheme: dark) { .speed-display { color: #94a3b8; } }
+
+      .hint {
+        margin-top: 12px; padding: 8px 10px; border-radius: 8px;
+        background: #f8fafc; color: #64748b;
+        font: 11px/1.5 -apple-system, system-ui, sans-serif;
+      }
+      @media (prefers-color-scheme: dark) {
+        .hint { background: rgba(255,255,255,0.04); color: #94a3b8; }
+      }
+      kbd {
+        background: rgba(0,0,0,0.06); padding: 1px 4px;
+        border-radius: 3px; font: 600 10px ui-monospace, monospace;
+      }
+      @media (prefers-color-scheme: dark) {
+        kbd { background: rgba(255,255,255,0.1); }
+      }
     </style>
   </head>
   <body>
-    <h1>Kokoro Reader</h1>
-
-    <label for="voice">Voice</label>
-    <select id="voice"></select>
-
-    <label for="speed">Speed <span id="speed-val">1.00×</span></label>
-    <div class="speed-row">
-      <input id="speed" type="range" min="0.7" max="1.3" step="0.05" value="1" />
+    <div class="header">
+      <h1 class="title">Kokoro Reader</h1>
+      <div class="subtitle">Natural neural voice · runs locally</div>
+      <div class="status idle" id="status"><span class="dot"></span><span id="status-text">Idle</span></div>
     </div>
 
-    <div class="row">
-      <button id="read" class="primary">Read selection</button>
-    </div>
-    <div class="row">
-      <button id="pause">Pause</button>
-      <button id="stop">Stop</button>
-    </div>
-    <div class="row">
-      <button id="pip">Open mini player</button>
-    </div>
+    <div class="body">
+      <div class="field">
+        <div class="label"><span>Voice</span></div>
+        <div class="row">
+          <select id="voice"></select>
+          <button class="icon" id="preview" title="Preview voice">▶</button>
+        </div>
+      </div>
 
-    <div class="hint">
-      <kbd>⌥⇧S</kbd> read · <kbd>⌥⇧X</kbd> stop · <kbd>⌥⇧M</kbd> mini player
+      <div class="field">
+        <div class="label"><span>Speed</span><span class="speed-display" id="speed-val">1.00×</span></div>
+        <input id="speed" type="range" min="0.7" max="1.3" step="0.05" value="1" />
+      </div>
+
+      <div class="row spread">
+        <button class="primary" id="read">▶ Read selection</button>
+      </div>
+      <div class="row spread" style="margin-top:6px;">
+        <button id="pause">⏸ Pause</button>
+        <button id="stop">⏹ Stop</button>
+      </div>
+      <div class="row spread" style="margin-top:6px;">
+        <button id="pip">⛶ Floating player</button>
+      </div>
+
+      <div class="hint">
+        <kbd>⌥⇧S</kbd> read &nbsp; <kbd>⌥⇧X</kbd> stop &nbsp; <kbd>⌥⇧P</kbd> pause &nbsp; <kbd>⌥⇧M</kbd> PiP
+      </div>
     </div>
 
     <script type="module" src="./popup.js"></script>

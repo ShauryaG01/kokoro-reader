@@ -46,12 +46,14 @@ async function getSelectionFromTab(tabId) {
 }
 
 async function readActiveTabSelection() {
-  console.log("[bg] readActiveTabSelection called");
+  // Try via content-script-relay (works without activeTab grant if content script is loaded)
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  console.log("[bg] active tab:", tab?.id, tab?.url?.slice(0, 60));
-  if (!tab?.id) { console.warn("[bg] no active tab"); return; }
-  let text = await getSelectionFromTab(tab.id);
-  console.log("[bg] selection length:", text.length);
+  if (!tab?.id) return;
+  let text = "";
+  try {
+    text = (await chrome.tabs.sendMessage(tab.id, { target: "content", type: "get-selection" })) || "";
+  } catch {}
+  if (!text) text = await getSelectionFromTab(tab.id);
   if (!text) {
     try {
       const [{ result } = {}] = await chrome.scripting.executeScript({
@@ -59,15 +61,12 @@ async function readActiveTabSelection() {
         func: () => document.body?.innerText?.slice(0, 5000) ?? "",
       });
       text = (result || "").trim();
-      console.log("[bg] body fallback length:", text.length);
-    } catch (e) { console.warn("[bg] executeScript fallback failed:", e); return; }
+    } catch { return; }
   }
-  if (!text) { console.warn("[bg] no text to read"); return; }
+  if (!text) return;
   const { voice = "af_heart", speed = 1.0 } = await chrome.storage.local.get(["voice", "speed"]);
   activeTabId = tab.id;
-  console.log(`[bg] sending speak (${text.length} chars, voice=${voice})`);
-  const result = await send("speak", { text, voice, speed });
-  console.log("[bg] speak result:", result);
+  await send("speak", { text, voice, speed });
 }
 
 let activeTabId = null;
@@ -128,17 +127,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       else setBadge("");
     }
     if (msg.type === "open-pip") openPipWindow();
-    if (msg.type === "broadcast" && msg.evt) {
-      const { type, payload } = msg.evt;
-      if (["chunk", "start", "done", "stopped", "paused", "resumed"].includes(type)) {
-        chrome.tabs.query({}).then((tabs) => {
-          console.log(`[bg] forwarding ${type} to ${tabs.length} tabs (idx=${payload?.index ?? "-"})`);
-          for (const t of tabs) {
-            if (t.id != null) chrome.tabs.sendMessage(t.id, { target: "any", type, payload }).catch(() => {});
-          }
-        });
-      }
-    }
+    if (msg.type === "broadcast" && msg.evt) forwardToTabs(msg.evt.type, msg.evt.payload);
   }
   // sendResponse not needed
 });
@@ -162,37 +151,38 @@ async function openPipWindow() {
 }
 chrome.windows.onRemoved.addListener((id) => { if (id === pipWindowId) pipWindowId = null; });
 
-// BroadcastChannel coordinates between offscreen, PiP, and background
+// De-dupe: same broadcast may arrive via BroadcastChannel (when SW is awake)
+// AND via offscreen's chrome.runtime.sendMessage (which always wakes SW).
+const recent = new Map();
+function forwardToTabs(type, payload) {
+  const key = `${type}:${payload?.index ?? "-"}`;
+  const now = Date.now();
+  for (const [k, t] of recent) if (now - t > 1000) recent.delete(k);
+  if (recent.has(key) && now - recent.get(key) < 250) return;
+  recent.set(key, now);
+
+  if (type === "paused") isPaused = true;
+  if (type === "resumed") isPaused = false;
+  if (type === "done" || type === "stopped") isPaused = false;
+
+  if (!["chunk", "start", "done", "stopped", "paused", "resumed"].includes(type)) return;
+  chrome.tabs.query({}).then((tabs) => {
+    for (const t of tabs) {
+      if (t.id != null) chrome.tabs.sendMessage(t.id, { target: "any", type, payload }).catch(() => {});
+    }
+  });
+}
+
+// BroadcastChannel from offscreen (fast path when SW is awake)
 const bc = new BroadcastChannel("kokoro");
 bc.onmessage = (ev) => {
   const { type, payload } = ev.data || {};
   if (!type) return;
-
-  // Commands from PiP window → forward to offscreen
   if (type === "command" && payload?.action) {
     if (payload.action === "pause") { isPaused = true; send("pause"); }
     if (payload.action === "resume") { isPaused = false; send("resume"); }
     if (payload.action === "stop") { isPaused = false; send("stop"); }
     return;
   }
-
-  // State sync for keyboard toggle
-  if (type === "paused") isPaused = true;
-  if (type === "resumed") isPaused = false;
-  if (type === "done" || type === "stopped") isPaused = false;
-
-  // Forward chunk/start/done/etc. to ALL tabs (PiP may be on a different tab
-  // than the active one; cheap to broadcast — tabs without a listener just no-op)
-  if (["chunk", "start", "done", "stopped", "paused", "resumed"].includes(type)) {
-    chrome.tabs.query({}).then((tabs) => {
-      console.log(`[bg] forwarding ${type} to ${tabs.length} tabs (idx=${payload?.index ?? "-"})`);
-      for (const t of tabs) {
-        if (t.id != null) {
-          chrome.tabs.sendMessage(t.id, { target: "any", type, payload }).catch((e) => {
-            // expected for tabs without content script (chrome://, etc)
-          });
-        }
-      }
-    }).catch((e) => console.error("[bg] tabs.query failed:", e));
-  }
+  forwardToTabs(type, payload);
 };
