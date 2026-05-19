@@ -126,51 +126,38 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       else if (s === "error") setBadge("ERR", "#dc2626");
       else setBadge("");
     }
-    if (msg.type === "open-pip") openPipWindow();
     if (msg.type === "broadcast" && msg.evt) forwardToTabs(msg.evt.type, msg.evt.payload);
+    if (msg.type === "pip-opened" && _sender.tab?.id != null) pipTabs.add(_sender.tab.id);
+    if (msg.type === "pip-closed" && _sender.tab?.id != null) pipTabs.delete(_sender.tab.id);
   }
   // sendResponse not needed
 });
 
-let pipWindowId = null;
-async function openPipWindow() {
-  if (pipWindowId != null) {
-    try {
-      const w = await chrome.windows.get(pipWindowId);
-      if (w) { chrome.windows.update(pipWindowId, { focused: true }); return; }
-    } catch { pipWindowId = null; }
-  }
-  const win = await chrome.windows.create({
-    url: chrome.runtime.getURL("src/pip.html"),
-    type: "popup",
-    width: 420,
-    height: 260,
-    focused: true,
-  });
-  pipWindowId = win.id;
-}
-chrome.windows.onRemoved.addListener((id) => { if (id === pipWindowId) pipWindowId = null; });
-
 // De-dupe: same broadcast may arrive via BroadcastChannel (when SW is awake)
 // AND via offscreen's chrome.runtime.sendMessage (which always wakes SW).
 const recent = new Map();
+const pipTabs = new Set(); // tabs with an active video PiP
+
 function forwardToTabs(type, payload) {
   const key = `${type}:${payload?.index ?? "-"}`;
   const now = Date.now();
-  for (const [k, t] of recent) if (now - t > 1000) recent.delete(k);
+  if (recent.size > 64) for (const [k, t] of recent) if (now - t > 1000) recent.delete(k);
   if (recent.has(key) && now - recent.get(key) < 250) return;
   recent.set(key, now);
 
   if (type === "paused") isPaused = true;
   if (type === "resumed") isPaused = false;
-  if (type === "done" || type === "stopped") isPaused = false;
+  if (type === "done" || type === "stopped") { isPaused = false; pipTabs.clear(); }
 
   if (!["chunk", "start", "done", "stopped", "paused", "resumed"].includes(type)) return;
-  chrome.tabs.query({}).then((tabs) => {
-    for (const t of tabs) {
-      if (t.id != null) chrome.tabs.sendMessage(t.id, { target: "any", type, payload }).catch(() => {});
-    }
-  });
+
+  // Only send to the active reading tab and any tabs that opened the PiP video.
+  const targets = new Set();
+  if (activeTabId != null) targets.add(activeTabId);
+  for (const id of pipTabs) targets.add(id);
+  for (const id of targets) {
+    chrome.tabs.sendMessage(id, { target: "any", type, payload }).catch(() => {});
+  }
 }
 
 // BroadcastChannel from offscreen (fast path when SW is awake)

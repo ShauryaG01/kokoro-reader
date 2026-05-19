@@ -13,7 +13,6 @@ export default defineConfig({
         content: resolve(__dirname, "src/content.js"),
         offscreen: resolve(__dirname, "src/offscreen.html"),
         popup: resolve(__dirname, "src/popup.html"),
-        pip: resolve(__dirname, "src/pip.html"),
       },
       output: {
         entryFileNames: "[name].js",

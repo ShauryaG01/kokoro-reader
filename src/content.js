@@ -56,6 +56,9 @@ function ensureWidget() {
     continuousMode = false;
   });
   // Click the sentence text to skip to next
+  widgetTextEl.title = "Click to skip to next sentence";
+  widgetTextEl.addEventListener("mouseenter", () => { widgetTextEl.style.opacity = "0.75"; });
+  widgetTextEl.addEventListener("mouseleave", () => { widgetTextEl.style.opacity = "1"; });
   widgetTextEl.addEventListener("click", () => {
     chrome.runtime.sendMessage({ target: "offscreen", type: "skip", payload: { delta: 1 } }).catch(() => {});
   });
@@ -80,7 +83,7 @@ function setWidgetPaused(paused) { ensureWidget(); widgetIsPaused = paused; widg
 // ---------- CSS Highlight API (sentence + word karaoke) ----------
 let sentenceHighlight = null;
 let wordHighlight = null;
-let karaokeTimer = null;
+let karaokeRaf = null;
 
 function initHighlight() {
   if (sentenceHighlight || !CSS.highlights) return;
@@ -108,7 +111,7 @@ function initHighlight() {
 function clearAllHighlights() {
   sentenceHighlight?.clear();
   wordHighlight?.clear();
-  if (karaokeTimer) { clearInterval(karaokeTimer); karaokeTimer = null; }
+  if (karaokeRaf) { cancelAnimationFrame(karaokeRaf); karaokeRaf = null; }
 }
 
 // Walk text nodes to find the substring and return a Range.
@@ -173,58 +176,65 @@ function findRangeForText(needle, root = document.body) {
   } catch { return null; }
 }
 
+// Pre-compute every word's Range up-front, then swap by index via rAF.
 function startKaraoke(found, words, durationMs) {
   if (!found || !words?.length || !wordHighlight) return;
-  if (karaokeTimer) clearInterval(karaokeTimer);
-  // Compute cumulative character offsets of each word relative to the sentence start
-  const sentenceText = words.join(" ");
+  if (karaokeRaf) { cancelAnimationFrame(karaokeRaf); karaokeRaf = null; }
+
+  // Build cumulative word offsets in the normalized text
+  const wordSpans = [];
   let offset = 0;
-  const wordSpans = words.map((w) => {
-    const start = offset;
-    const end = start + w.length;
-    offset = end + 1; // +1 for the space
-    return { start, end };
+  for (const w of words) {
+    wordSpans.push({ start: offset, end: offset + w.length });
+    offset += w.length + 1;
+  }
+
+  // Locate once per word — much cheaper than scanning every tick.
+  const locate = (abs) => {
+    for (let i = 0; i < found.nodes.length; i++) {
+      const m = found.nodes[i];
+      const next = i + 1 < found.nodes.length ? found.nodes[i + 1].start : Infinity;
+      if (abs >= m.start && abs <= next) {
+        const normOff = abs - m.start;
+        const raw = m.raw;
+        let seen = 0, rawOff = 0, prev = false;
+        for (; rawOff < raw.length && seen < normOff; rawOff++) {
+          const c = raw[rawOff];
+          if (/\s/.test(c)) { if (!prev) seen++; prev = true; }
+          else { seen++; prev = false; }
+        }
+        return { node: m.node, offset: Math.min(rawOff, raw.length) };
+      }
+    }
+    const last = found.nodes[found.nodes.length - 1];
+    return { node: last.node, offset: last.raw.length };
+  };
+  const ranges = wordSpans.map(({ start, end }) => {
+    try {
+      const s = locate(found.textStart + start);
+      const e = locate(found.textStart + end);
+      const r = document.createRange();
+      r.setStart(s.node, s.offset); r.setEnd(e.node, e.offset);
+      return r;
+    } catch { return null; }
   });
+
   const perWord = Math.max(60, durationMs / words.length);
   const startMs = performance.now();
+  let lastIdx = -1;
 
-  karaokeTimer = setInterval(() => {
+  const tick = () => {
     const elapsed = performance.now() - startMs;
     const idx = Math.min(words.length - 1, Math.floor(elapsed / perWord));
-    const { start, end } = wordSpans[idx];
-    const absStart = found.textStart + start;
-    const absEnd = found.textStart + end;
-    // Build a sub-range
-    const locate = (abs) => {
-      for (let i = 0; i < found.nodes.length; i++) {
-        const m = found.nodes[i];
-        const next = i + 1 < found.nodes.length ? found.nodes[i + 1].start : Infinity;
-        if (abs >= m.start && abs <= next) {
-          const normOff = abs - m.start;
-          const raw = m.raw;
-          let seen = 0, rawOff = 0, prev = false;
-          for (; rawOff < raw.length && seen < normOff; rawOff++) {
-            const c = raw[rawOff];
-            if (/\s/.test(c)) { if (!prev) seen++; prev = true; }
-            else { seen++; prev = false; }
-          }
-          return { node: m.node, offset: Math.min(rawOff, raw.length) };
-        }
-      }
-      const last = found.nodes[found.nodes.length - 1];
-      return { node: last.node, offset: last.raw.length };
-    };
-    try {
-      const s = locate(absStart);
-      const e = locate(absEnd);
-      const r = document.createRange();
-      r.setStart(s.node, s.offset);
-      r.setEnd(e.node, e.offset);
-      wordHighlight.clear();
-      wordHighlight.add(r);
-    } catch {}
-    if (elapsed > durationMs) clearInterval(karaokeTimer);
-  }, 50);
+    if (idx !== lastIdx) {
+      lastIdx = idx;
+      const r = ranges[idx];
+      if (r) { wordHighlight.clear(); wordHighlight.add(r); }
+    }
+    if (elapsed < durationMs + 80) karaokeRaf = requestAnimationFrame(tick);
+    else karaokeRaf = null;
+  };
+  karaokeRaf = requestAnimationFrame(tick);
 }
 
 function highlightSentence(text, durationMs = 0) {
@@ -232,7 +242,7 @@ function highlightSentence(text, durationMs = 0) {
   if (!sentenceHighlight) return;
   sentenceHighlight.clear();
   wordHighlight?.clear();
-  if (karaokeTimer) { clearInterval(karaokeTimer); karaokeTimer = null; }
+  if (karaokeRaf) { cancelAnimationFrame(karaokeRaf); karaokeRaf = null; }
   const found = findRangeForText(text, lastReadRoot || document.body);
   if (!found) return;
   sentenceHighlight.add(found.range);
@@ -253,9 +263,14 @@ let currentIndex = 0, currentTotal = 0, isPipPaused = false, pulsePhase = 0;
 
 function ensureVideoStack() {
   if (canvas) return;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
   canvas = document.createElement("canvas");
-  canvas.width = 720; canvas.height = 420;
+  canvas.width = 720 * dpr; canvas.height = 420 * dpr;
   ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+  // Logical dimensions used by drawFrame
+  canvas._logicalW = 720;
+  canvas._logicalH = 420;
   video = document.createElement("video");
   video.muted = true; video.playsInline = true;
   video.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;";
@@ -267,7 +282,7 @@ function roundedRect(c,x,y,w,h,r){c.beginPath();c.moveTo(x+r,y);c.arcTo(x+w,y,x+
 
 function drawFrame() {
   if (!ctx) return;
-  const W = canvas.width, H = canvas.height;
+  const W = canvas._logicalW, H = canvas._logicalH;
   const grad = ctx.createLinearGradient(0, 0, 0, H);
   grad.addColorStop(0, "#0b1220"); grad.addColorStop(1, "#1e293b");
   ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
@@ -341,6 +356,7 @@ async function openMiniPlayer() {
   if (document.pictureInPictureElement === video) return;
   try {
     await video.requestPictureInPicture();
+    chrome.runtime.sendMessage({ target: "background", type: "pip-opened" }).catch(() => {});
     if ("mediaSession" in navigator) {
       navigator.mediaSession.metadata = new MediaMetadata({ title: "Kokoro Reader", artist: "Reading aloud" });
       navigator.mediaSession.setActionHandler("pause", () => chrome.runtime.sendMessage({ target: "offscreen", type: "pause" }).catch(()=>{}));
@@ -349,7 +365,10 @@ async function openMiniPlayer() {
       navigator.mediaSession.setActionHandler("previoustrack", () => chrome.runtime.sendMessage({ target: "offscreen", type: "skip", payload: { delta: -1 } }).catch(()=>{}));
       navigator.mediaSession.setActionHandler("nexttrack", () => chrome.runtime.sendMessage({ target: "offscreen", type: "skip", payload: { delta: 1 } }).catch(()=>{}));
     }
-    video.addEventListener("leavepictureinpicture", () => stopDrawLoop(), { once: true });
+    video.addEventListener("leavepictureinpicture", () => {
+      stopDrawLoop();
+      chrome.runtime.sendMessage({ target: "background", type: "pip-closed" }).catch(() => {});
+    }, { once: true });
   } catch (e) { alert("Couldn't open mini player: " + e.message); }
 }
 
@@ -395,18 +414,17 @@ let lastReadRoot = null; // element used for last reading (for highlight scoping
 let lastReadText = "";
 
 function nextParagraphAfter(text, root) {
-  // Find a <p> in root whose text we haven't read yet — pick the one immediately after
-  // the paragraph that contained the last sentence (approximate by finding the last
-  // sentence in the DOM and walking forward).
-  const tail = text.slice(-100).trim();
+  // textContent is cheaper than innerText (no layout). Match on a short suffix.
+  const tail = text.slice(-100).trim().slice(0, 60);
+  if (!tail) return null;
   const ps = Array.from((root || document.body).querySelectorAll("p, li, h2, h3, blockquote"));
   let anchor = -1;
   for (let i = 0; i < ps.length; i++) {
-    if (ps[i].innerText.includes(tail.slice(0, 60))) { anchor = i; break; }
+    if ((ps[i].textContent || "").includes(tail)) { anchor = i; break; }
   }
   if (anchor < 0) return null;
   for (let i = anchor + 1; i < ps.length; i++) {
-    const t = (ps[i].innerText || "").trim();
+    const t = (ps[i].textContent || "").trim();
     if (t.length > 20) return t;
   }
   return null;
