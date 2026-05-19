@@ -92,6 +92,9 @@ function initHighlight() {
   try {
     sentenceHighlight = new Highlight();
     wordHighlight = new Highlight();
+    // Paint above ::selection — without this, the browser's blue selection
+    // covers our yellow highlight until the user clicks elsewhere.
+    try { sentenceHighlight.priority = 1; wordHighlight.priority = 2; } catch {}
     CSS.highlights.set("kokoro-sentence", sentenceHighlight);
     CSS.highlights.set("kokoro-word", wordHighlight);
     const style = document.createElement("style");
@@ -692,6 +695,24 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     drawFrame();
     setWidgetMeta("Reading…");
     showWidget();
+    // If lastReadRoot wasn't set by our own keyboard path (e.g. right-click read),
+    // derive it from the current selection so highlights search the right subtree.
+    try {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0) {
+        const r = sel.getRangeAt(0);
+        const root = r.commonAncestorContainer.nodeType === 1
+          ? r.commonAncestorContainer
+          : r.commonAncestorContainer.parentElement;
+        if (root && root !== document.body) lastReadRoot = root;
+      }
+    } catch {}
+    // Clear the browser's blue selection so it doesn't sit on top of our
+    // yellow ::highlight overlay (especially after right-click read aloud).
+    try { window.getSelection()?.removeAllRanges(); } catch {}
+    // Invalidate cached doc text — selection clearing doesn't change DOM
+    // but a fresh session may target a different root.
+    docCache = null; docCacheRoot = null;
   } else if (msg.type === "paused") { isPipPaused = true; setWidgetPaused(true); drawFrame(); }
   else if (msg.type === "resumed") { isPipPaused = false; setWidgetPaused(false); drawFrame(); }
   else if (msg.type === "done") {
