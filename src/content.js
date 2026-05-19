@@ -70,91 +70,6 @@ function setWidgetPaused(paused) {
   widgetPauseBtn.textContent = paused ? "▶" : "⏸";
 }
 
-// ---------- Floating "Read" button next to selection ----------
-let readBtnEl = null;
-function ensureReadBtn() {
-  if (readBtnEl) return readBtnEl;
-  readBtnEl = document.createElement("button");
-  readBtnEl.id = "__kokoro_readbtn__";
-  readBtnEl.type = "button";
-  readBtnEl.style.cssText = `
-    all: initial;
-    position: absolute; z-index: 2147483647;
-    display: none; align-items: center; gap: 6px;
-    padding: 6px 10px; border-radius: 999px; cursor: pointer;
-    background: linear-gradient(135deg,#2563eb,#7c3aed); color: #fff;
-    font: 600 12px/1 -apple-system, system-ui, sans-serif;
-    box-shadow: 0 8px 20px rgba(37,99,235,.35), 0 0 0 1px rgba(255,255,255,.1);
-    user-select: none; -webkit-user-select: none;
-    transform: translate(-50%, 8px); opacity: 0;
-    transition: opacity .15s ease, transform .15s ease;
-  `;
-  readBtnEl.innerHTML = `<span style="font-size:13px;">▶</span><span>Read</span>`;
-  document.documentElement.appendChild(readBtnEl);
-  readBtnEl.addEventListener("mousedown", (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-  });
-  readBtnEl.addEventListener("click", (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const text = (window.getSelection()?.toString() || "").trim();
-    if (!text) return;
-    hideReadBtn();
-    setWidgetMeta("Generating…");
-    setWidgetText("");
-    setWidgetPaused(false);
-    showWidget();
-    chrome.runtime.sendMessage({ target: "background", type: "read", text }).catch(() => {});
-  });
-  return readBtnEl;
-}
-function showReadBtn(x, y) {
-  const b = ensureReadBtn();
-  b.style.left = `${x}px`;
-  b.style.top = `${y}px`;
-  b.style.display = "inline-flex";
-  requestAnimationFrame(() => {
-    b.style.opacity = "1";
-    b.style.transform = "translate(-50%, 0)";
-  });
-}
-function hideReadBtn() {
-  if (!readBtnEl) return;
-  readBtnEl.style.opacity = "0";
-  readBtnEl.style.transform = "translate(-50%, 8px)";
-  setTimeout(() => { if (readBtnEl) readBtnEl.style.display = "none"; }, 150);
-}
-
-function isWithinOurUI(node) {
-  while (node) {
-    if (node.id === "__kokoro_widget__" || node.id === "__kokoro_readbtn__") return true;
-    node = node.parentNode;
-  }
-  return false;
-}
-
-document.addEventListener("mouseup", (e) => {
-  // Tiny delay so selection settles
-  setTimeout(() => {
-    const sel = window.getSelection();
-    const text = sel?.toString().trim() || "";
-    if (text.length < 5) { hideReadBtn(); return; }
-    if (e.target && isWithinOurUI(e.target)) return;
-    const range = sel.getRangeAt(sel.rangeCount - 1);
-    const rect = range.getBoundingClientRect();
-    if (!rect.width && !rect.height) { hideReadBtn(); return; }
-    const x = rect.left + window.scrollX + rect.width / 2;
-    const y = rect.bottom + window.scrollY + 10;
-    showReadBtn(x, y);
-  }, 0);
-});
-document.addEventListener("mousedown", (e) => {
-  if (e.target && isWithinOurUI(e.target)) return;
-  hideReadBtn();
-});
-document.addEventListener("scroll", () => hideReadBtn(), { passive: true });
-
 // ---------- CSS Highlight API: highlight current sentence in page ----------
 let chunkHighlight = null;
 let savedSelectionText = "";
@@ -442,7 +357,6 @@ function startRead() {
   setWidgetText("");
   setWidgetPaused(false);
   showWidget();
-  hideReadBtn();
   chrome.runtime.sendMessage({ target: "background", type: "read", text }).catch(() => {});
 }
 
