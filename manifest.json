@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Kokoro Reader",
+  "version": "0.1.0",
+  "description": "Reads selected text aloud using the Kokoro-82M neural TTS model, fully in-browser.",
+  "permissions": ["offscreen", "contextMenus", "storage", "activeTab", "scripting"],
+  "host_permissions": [
+    "https://huggingface.co/*",
+    "https://cdn-lfs.huggingface.co/*",
+    "https://cas-bridge.xethub.hf.co/*"
+  ],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_popup": "src/popup.html", "default_title": "Kokoro Reader" },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "commands": {},
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
+  "web_accessible_resources": [
+    { "resources": ["ort/*"], "matches": ["<all_urls>"] }
+  ]
+}
