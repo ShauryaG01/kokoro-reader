@@ -13,25 +13,21 @@ function _status(status) {
 const bc = new BroadcastChannel("kokoro");
 function _broadcast(type, payload) {
   try { bc.postMessage({ type, payload }); } catch {}
-  // Also notify background via runtime — BroadcastChannel doesn't wake a dormant SW.
   try { chrome.runtime.sendMessage({ target: "background", type: "broadcast", evt: { type, payload } }); } catch {}
 }
 window.addEventListener("error", (e) => _relay("[offscreen window error]", e.message));
 window.addEventListener("unhandledrejection", (e) => _relay("[offscreen rejection]", String(e.reason)));
 
+// ============================================================
+// Model loading
+// ============================================================
 let ttsPromise = null;
 let ttsInstance = null;
-let currentSource = null;
 let audioCtx = null;
-let queue = [];
-let speaking = false;
-let speakToken = 0;
-let fallbackUtter = null;
+let currentSource = null;
 
 function getCtx() {
-  if (!audioCtx || audioCtx.state === "closed") {
-    audioCtx = new AudioContext({ sampleRate: 24000 });
-  }
+  if (!audioCtx || audioCtx.state === "closed") audioCtx = new AudioContext({ sampleRate: 24000 });
   return audioCtx;
 }
 
@@ -49,8 +45,7 @@ async function loadTTS() {
     ttsPromise = KokoroTTS.from_pretrained(
       "onnx-community/Kokoro-82M-v1.0-ONNX",
       {
-        dtype,
-        device,
+        dtype, device,
         progress_callback: (p) => {
           if (p?.status) _relay(`[kokoro] ${p.status} ${p.file ?? ""} ${p.progress?.toFixed?.(1) ?? ""}`);
         },
@@ -61,52 +56,87 @@ async function loadTTS() {
   return ttsPromise;
 }
 
+// ============================================================
+// Text cleaning + chunking + dialogue detection
+// ============================================================
 function cleanText(raw) {
   return raw
-    // strip URLs
     .replace(/\bhttps?:\/\/\S+/gi, " ")
     .replace(/\bwww\.\S+/gi, " ")
-    // strip email addresses
     .replace(/\b[\w.+-]+@[\w.-]+\.\w+/g, " ")
-    // strip markdown emphasis chars
     .replace(/[*_`]{1,3}([^*_`\n]+)[*_`]{1,3}/g, "$1")
-    // strip bracketed footnote markers like [1], [12], [citation needed]
     .replace(/\[[^\]]{1,40}\]/g, " ")
-    // normalize smart quotes
     .replace(/[‘’]/g, "'")
     .replace(/[“”]/g, '"')
-    // em/en dash → comma pause (sounds better than "dash")
     .replace(/\s*[—–]\s*/g, ", ")
-    // ellipsis → period
     .replace(/…/g, ". ")
-    // bullets / arrows / misc symbols → space
     .replace(/[•·●◦▪►▸→⇒]/g, " ")
-    // collapse whitespace
     .replace(/[ \t]+/g, " ")
     .replace(/\n{2,}/g, ". ")
     .replace(/\s+\./g, ".")
     .trim();
 }
 
-function chunkText(text) {
-  // One sentence per chunk so the PiP shows one line at a time.
-  // Very long sentences (>320 chars) are split on commas/semicolons so Kokoro doesn't choke.
+// Split a sentence into segments tagged as "narrator" or "dialogue" by detecting "quoted speech".
+// Returns [{ text, role }, ...] for the whole input. Adjacent same-role segments are merged.
+function splitByRole(text) {
+  const out = [];
+  let i = 0;
+  while (i < text.length) {
+    const q = text.indexOf('"', i);
+    if (q < 0) { out.push({ text: text.slice(i), role: "narrator" }); break; }
+    if (q > i) out.push({ text: text.slice(i, q), role: "narrator" });
+    const end = text.indexOf('"', q + 1);
+    if (end < 0) { out.push({ text: text.slice(q), role: "dialogue" }); break; }
+    out.push({ text: text.slice(q + 1, end), role: "dialogue" });
+    i = end + 1;
+  }
+  // merge adjacent same-role and trim
+  const merged = [];
+  for (const s of out) {
+    const t = s.text.replace(/^\s+|\s+$/g, "");
+    if (!t) continue;
+    const last = merged[merged.length - 1];
+    if (last && last.role === s.role) last.text += " " + t;
+    else merged.push({ text: t, role: s.role });
+  }
+  return merged;
+}
+
+function chunkText(text, opts = {}) {
+  const { narratorVoice, dialogueVoice } = opts;
   const MAX = 320;
   const sentences = text.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
   const out = [];
-  for (const s of sentences) {
-    if (s.length <= MAX) { out.push(s); continue; }
-    const parts = s.split(/(?<=[,;:])\s+/);
+
+  const pushSegment = (segText, roleVoice) => {
+    if (segText.length <= MAX) { out.push({ text: segText, voice: roleVoice }); return; }
+    const parts = segText.split(/(?<=[,;:])\s+/);
     let buf = "";
     for (const p of parts) {
-      if ((buf + " " + p).trim().length > MAX && buf) { out.push(buf.trim()); buf = p; }
+      if ((buf + " " + p).trim().length > MAX && buf) { out.push({ text: buf.trim(), voice: roleVoice }); buf = p; }
       else { buf = buf ? buf + " " + p : p; }
     }
-    if (buf.trim()) out.push(buf.trim());
+    if (buf.trim()) out.push({ text: buf.trim(), voice: roleVoice });
+  };
+
+  for (const s of sentences) {
+    if (dialogueVoice && dialogueVoice !== narratorVoice && s.includes('"')) {
+      const roles = splitByRole(s);
+      for (const r of roles) {
+        const v = r.role === "dialogue" ? dialogueVoice : narratorVoice;
+        pushSegment(r.text, v);
+      }
+    } else {
+      pushSegment(s, narratorVoice);
+    }
   }
   return out;
 }
 
+// ============================================================
+// Audio playback
+// ============================================================
 function playFloat32(samples, sampleRate) {
   return new Promise((resolve) => {
     const ctx = getCtx();
@@ -128,8 +158,7 @@ function pickFallbackVoice() {
     en.find((v) => /premium/i.test(v.name)) ||
     en.find((v) => /enhanced|neural|natural/i.test(v.name)) ||
     en.find((v) => v.default) ||
-    en[0] ||
-    all[0]
+    en[0] || all[0]
   );
 }
 
@@ -137,78 +166,109 @@ function fallbackSpeak(text) {
   return new Promise((resolve) => {
     const u = new SpeechSynthesisUtterance(text);
     const v = pickFallbackVoice();
-    if (v) { u.voice = v; u.lang = v.lang; _relay(`[fallback] voice=${v.name} (${v.lang})`); }
+    if (v) { u.voice = v; u.lang = v.lang; }
     u.onend = resolve;
     u.onerror = resolve;
-    fallbackUtter = u;
     speechSynthesis.speak(u);
   });
 }
 
-async function speak(rawText, voice, speed = 1.0) {
-  const myToken = ++speakToken;
-  stop();
-  speakToken = myToken; // stop() bumped it; restore so this run is the active one
-  speaking = true;
+// ============================================================
+// Session state — supports skip/jump
+// ============================================================
+let session = null; // { chunks, speed, idx, generation }
+let sessionGen = 0;
 
-  const text = cleanText(rawText);
-  if (!text) { speaking = false; _status("idle"); return; }
+function setSession(s) { session = s; }
 
-  // Wait briefly if model is still loading
+async function startSession({ text, voice, speed = 1.0, dialogueVoice = null }) {
+  await stopSession();
+  const cleaned = cleanText(text);
+  if (!cleaned) { _status("idle"); _broadcast("done", {}); return; }
+
+  // Wait briefly for model
   if (!ttsInstance) {
     _status("loading");
     loadTTS().catch(() => {});
     const ready = await new Promise((r) => {
-      const i = setInterval(() => { if (ttsInstance || speakToken !== myToken) { clearInterval(i); r(!!ttsInstance); } }, 100);
-      setTimeout(() => { clearInterval(i); r(!!ttsInstance); }, 3000);
+      const t0 = Date.now();
+      const i = setInterval(() => {
+        if (ttsInstance) { clearInterval(i); r(true); }
+        else if (Date.now() - t0 > 3000) { clearInterval(i); r(false); }
+      }, 100);
     });
-    if (speakToken !== myToken) return;
     if (!ready) {
       _relay("[kokoro] still loading — fallback");
-      _broadcast("chunk", { text, index: 0, total: 1 });
-      await fallbackSpeak(text);
-      if (speakToken === myToken) { speaking = false; _status("idle"); _broadcast("done", {}); }
+      _broadcast("chunk", { text: cleaned, index: 0, total: 1, durationMs: 0 });
+      await fallbackSpeak(cleaned);
+      _broadcast("done", {});
+      _status("idle");
       return;
     }
   }
 
+  const chunks = chunkText(cleaned, { narratorVoice: voice, dialogueVoice });
+  if (!chunks.length) { _status("idle"); _broadcast("done", {}); return; }
+
+  const gen = ++sessionGen;
+  setSession({ chunks, speed, idx: 0, gen });
   _status("playing");
+  _broadcast("start", { totalChunks: chunks.length });
+  await playLoop(gen);
+}
+
+async function playLoop(myGen) {
   const tts = ttsInstance;
-  queue = chunkText(text);
-  _relay(`[kokoro] chunks=${queue.length} voice=${voice} speed=${speed}`);
-  if (!queue.length) { speaking = false; _status("idle"); return; }
-
-  _broadcast("start", { totalChunks: queue.length });
-
-  let nextGen = tts.generate(queue[0], { voice, speed });
-  for (let i = 0; i < queue.length; i++) {
-    if (speakToken !== myToken) return;
-    const audio = await nextGen;
-    if (speakToken !== myToken) return;
-    if (i + 1 < queue.length) nextGen = tts.generate(queue[i + 1], { voice, speed });
+  while (session && session.gen === myGen && session.idx < session.chunks.length) {
+    const i = session.idx;
+    const { text, voice } = session.chunks[i];
+    let audio;
+    try {
+      audio = await tts.generate(text, { voice, speed: session.speed });
+    } catch (e) {
+      _relay("ERROR:", "generate failed:", String(e));
+      if (session?.gen === myGen) session.idx++;
+      continue;
+    }
+    if (!session || session.gen !== myGen || session.idx !== i) continue;
     try { await getCtx().resume(); } catch {}
-    _broadcast("chunk", { text: queue[i], index: i, total: queue.length });
+    const durationMs = Math.round((audio.audio.length / audio.sampling_rate) * 1000);
+    _broadcast("chunk", { text, index: i, total: session.chunks.length, durationMs, voice });
     await playFloat32(audio.audio, audio.sampling_rate);
+    if (!session || session.gen !== myGen) return;
+    if (session.idx === i) session.idx++;
   }
-  if (speakToken === myToken) {
-    speaking = false;
-    _status("idle");
+  if (session && session.gen === myGen) {
+    setSession(null);
     _broadcast("done", {});
+    _status("idle");
   }
 }
 
-function stop() {
-  speakToken++;
-  speaking = false;
-  queue = [];
-  if (currentSource) {
-    try { currentSource.stop(); } catch {}
-    currentSource = null;
+async function stopSession() {
+  if (session) {
+    sessionGen++;
+    setSession(null);
+    _broadcast("stopped", {});
   }
+  if (currentSource) { try { currentSource.stop(); } catch {} currentSource = null; }
   try { speechSynthesis.cancel(); } catch {}
-  fallbackUtter = null;
   _status("idle");
-  _broadcast("stopped", {});
+}
+
+function skip(delta) {
+  if (!session) return;
+  const next = Math.max(0, Math.min(session.chunks.length - 1, session.idx + delta));
+  if (next === session.idx) return;
+  session.idx = next;
+  if (currentSource) { try { currentSource.stop(); } catch {} currentSource = null; }
+}
+
+function jump(idx) {
+  if (!session) return;
+  const target = Math.max(0, Math.min(session.chunks.length - 1, idx));
+  session.idx = target;
+  if (currentSource) { try { currentSource.stop(); } catch {} currentSource = null; }
 }
 
 async function pause() {
@@ -222,23 +282,26 @@ async function resume() {
   _broadcast("resumed", {});
 }
 
+// ============================================================
+// Message handling
+// ============================================================
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.target !== "offscreen") return;
-  if (msg.type === "speak") {
-    speak(msg.payload.text, msg.payload.voice, msg.payload.speed).catch((e) => {
-      _status("error"); _relay("ERROR:", "[kokoro] speak failed:", String(e));
-    });
-    sendResponse({ ok: true, started: true });
-    return false;
-  }
-  if (msg.type === "stop") { stop(); sendResponse({ ok: true }); return false; }
-  if (msg.type === "pause") { pause(); sendResponse({ ok: true }); return false; }
-  if (msg.type === "resume") { resume(); sendResponse({ ok: true }); return false; }
-  if (msg.type === "prewarm") {
-    _status("loading");
-    loadTTS().then(() => _status("idle")).catch(() => _status("error"));
-    sendResponse({ ok: true });
-    return false;
+  switch (msg.type) {
+    case "speak":
+      startSession(msg.payload).catch((e) => { _status("error"); _relay("ERROR:", "speak failed:", String(e)); });
+      sendResponse({ ok: true, started: true });
+      return false;
+    case "stop": stopSession(); sendResponse({ ok: true }); return false;
+    case "pause": pause(); sendResponse({ ok: true }); return false;
+    case "resume": resume(); sendResponse({ ok: true }); return false;
+    case "skip": skip(msg.payload?.delta ?? 1); sendResponse({ ok: true }); return false;
+    case "jump": jump(msg.payload?.index ?? 0); sendResponse({ ok: true }); return false;
+    case "prewarm":
+      _status("loading");
+      loadTTS().then(() => _status("idle")).catch(() => _status("error"));
+      sendResponse({ ok: true });
+      return false;
   }
 });
 

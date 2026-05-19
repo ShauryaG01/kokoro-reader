@@ -81,9 +81,9 @@ chrome.runtime.onInstalled.addListener(() => {
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== "kokoro-read" || !info.selectionText) return;
-  const { voice = "af_heart", speed = 1.0 } = await chrome.storage.local.get(["voice", "speed"]);
+  const { voice = "af_heart", speed = 1.0, dialogueVoice = null } = await chrome.storage.local.get(["voice", "speed", "dialogueVoice"]);
   activeTabId = tab?.id ?? null;
-  await send("speak", { text: info.selectionText, voice, speed });
+  await send("speak", { text: info.selectionText, voice, speed, dialogueVoice });
 });
 
 let isPaused = false;
@@ -107,8 +107,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.type === "read" && msg.text) {
       isPaused = false;
       activeTabId = _sender.tab?.id ?? null;
-      chrome.storage.local.get(["voice", "speed"]).then(({ voice = "af_heart", speed = 1.0 }) => {
-        send("speak", { text: msg.text, voice, speed });
+      chrome.storage.local.get(["voice", "speed", "dialogueVoice"]).then(({ voice = "af_heart", speed = 1.0, dialogueVoice = null }) => {
+        send("speak", { text: msg.text, voice, speed, dialogueVoice });
       });
     }
     if (msg.type === "toggle-pause") { send(isPaused ? "resume" : "pause"); isPaused = !isPaused; }

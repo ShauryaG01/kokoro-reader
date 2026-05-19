@@ -1,12 +1,15 @@
 import { VOICES } from "./voices.js";
 
 const voiceSel = document.getElementById("voice");
+const dialogueSel = document.getElementById("dialogue-voice");
 for (const v of VOICES) {
-  const opt = document.createElement("option");
-  opt.value = v.id;
-  opt.textContent = v.label;
-  voiceSel.appendChild(opt);
+  const o1 = document.createElement("option"); o1.value = v.id; o1.textContent = v.label; voiceSel.appendChild(o1);
+  const o2 = document.createElement("option"); o2.value = v.id; o2.textContent = v.label; dialogueSel.appendChild(o2);
 }
+// Add an "off" option to dialogue
+const offOpt = document.createElement("option");
+offOpt.value = ""; offOpt.textContent = "Off (single voice)";
+dialogueSel.insertBefore(offOpt, dialogueSel.firstChild);
 
 const speedInput = document.getElementById("speed");
 const speedVal = document.getElementById("speed-val");
@@ -17,12 +20,14 @@ function renderSpeed(v) {
   speedInput.style.setProperty("--p", `${pct}%`);
 }
 
-const { voice = "af_heart", speed = 1.0 } = await chrome.storage.local.get(["voice", "speed"]);
+const { voice = "af_heart", speed = 1.0, dialogueVoice = "" } = await chrome.storage.local.get(["voice", "speed", "dialogueVoice"]);
 voiceSel.value = voice;
+dialogueSel.value = dialogueVoice;
 speedInput.value = speed;
 renderSpeed(speed);
 
 voiceSel.addEventListener("change", () => chrome.storage.local.set({ voice: voiceSel.value }));
+dialogueSel.addEventListener("change", () => chrome.storage.local.set({ dialogueVoice: dialogueSel.value }));
 speedInput.addEventListener("input", () => {
   renderSpeed(speedInput.value);
   chrome.storage.local.set({ speed: Number(speedInput.value) });

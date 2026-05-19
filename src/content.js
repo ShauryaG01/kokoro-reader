@@ -2,7 +2,7 @@
 // Kokoro Reader — content script
 // ============================================================
 
-// ---------- In-page widget (slim pill at bottom-center) ----------
+// ---------- Widget (slim pill at bottom-center) ----------
 let widgetEl = null;
 let widgetTextEl = null;
 let widgetMetaEl = null;
@@ -16,20 +16,23 @@ function ensureWidget() {
   widgetEl.style.cssText = `
     all: initial;
     position: fixed; left: 50%; bottom: 28px; transform: translate(-50%, 20px);
-    max-width: min(680px, 90vw); min-width: 320px;
-    display: none; align-items: center; gap: 10px;
-    padding: 8px 10px 8px 14px; border-radius: 999px;
-    background: rgba(15, 23, 42, 0.92); color: #f1f5f9;
+    max-width: min(720px, 92vw); min-width: 360px;
+    display: none; align-items: center; gap: 8px;
+    padding: 6px 8px 6px 14px; border-radius: 999px;
+    background: rgba(15, 23, 42, 0.93); color: #f1f5f9;
     font: 13.5px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
     box-shadow: 0 12px 32px rgba(0,0,0,0.32), 0 0 0 1px rgba(255,255,255,0.06);
     z-index: 2147483646; backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
     opacity: 0; transition: opacity .18s ease, transform .18s ease;
   `;
+  const btn = (id, label, title, color) => `<button id="${id}" type="button" title="${title}" style="all:initial;cursor:pointer;width:26px;height:26px;border-radius:50%;background:${color};display:inline-flex;align-items:center;justify-content:center;color:#f1f5f9;font:12px/1 -apple-system,system-ui,sans-serif;flex-shrink:0;">${label}</button>`;
   widgetEl.innerHTML = `
     <span id="__kkr_meta__" style="all:initial;font:600 10px/1 -apple-system,system-ui,sans-serif;color:#94a3b8;text-transform:uppercase;letter-spacing:0.06em;white-space:nowrap;flex-shrink:0;"></span>
-    <span id="__kkr_text__" style="all:initial;font:13.5px/1.4 -apple-system,system-ui,sans-serif;color:#f1f5f9;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
-    <button id="__kkr_pause__" type="button" title="Pause/Resume" style="all:initial;cursor:pointer;width:28px;height:28px;border-radius:50%;background:rgba(255,255,255,0.08);display:inline-flex;align-items:center;justify-content:center;color:#f1f5f9;font:13px/1 -apple-system,system-ui,sans-serif;flex-shrink:0;">⏸</button>
-    <button id="__kkr_stop__" type="button" title="Stop" style="all:initial;cursor:pointer;width:28px;height:28px;border-radius:50%;background:rgba(239,68,68,0.85);display:inline-flex;align-items:center;justify-content:center;color:#fff;font:11px/1 -apple-system,system-ui,sans-serif;flex-shrink:0;">✕</button>
+    <span id="__kkr_text__" style="all:initial;font:13.5px/1.4 -apple-system,system-ui,sans-serif;color:#f1f5f9;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;" title="Click to skip ahead"></span>
+    ${btn("__kkr_prev__","⏮","Previous sentence","rgba(255,255,255,0.08)")}
+    ${btn("__kkr_pause__","⏸","Pause/Resume","rgba(255,255,255,0.08)")}
+    ${btn("__kkr_next__","⏭","Next sentence","rgba(255,255,255,0.08)")}
+    ${btn("__kkr_stop__","✕","Stop","rgba(239,68,68,0.85)")}
   `;
   document.documentElement.appendChild(widgetEl);
 
@@ -42,8 +45,19 @@ function ensureWidget() {
     widgetIsPaused = !widgetIsPaused;
     widgetPauseBtn.textContent = widgetIsPaused ? "▶" : "⏸";
   });
+  widgetEl.querySelector("#__kkr_prev__").addEventListener("click", () => {
+    chrome.runtime.sendMessage({ target: "offscreen", type: "skip", payload: { delta: -1 } }).catch(() => {});
+  });
+  widgetEl.querySelector("#__kkr_next__").addEventListener("click", () => {
+    chrome.runtime.sendMessage({ target: "offscreen", type: "skip", payload: { delta: 1 } }).catch(() => {});
+  });
   widgetEl.querySelector("#__kkr_stop__").addEventListener("click", () => {
     chrome.runtime.sendMessage({ target: "offscreen", type: "stop" }).catch(() => {});
+    continuousMode = false;
+  });
+  // Click the sentence text to skip to next
+  widgetTextEl.addEventListener("click", () => {
+    chrome.runtime.sendMessage({ target: "offscreen", type: "skip", payload: { delta: 1 } }).catch(() => {});
   });
   return widgetEl;
 }
@@ -51,10 +65,7 @@ function ensureWidget() {
 function showWidget() {
   const w = ensureWidget();
   w.style.display = "inline-flex";
-  requestAnimationFrame(() => {
-    w.style.opacity = "1";
-    w.style.transform = "translate(-50%, 0)";
-  });
+  requestAnimationFrame(() => { w.style.opacity = "1"; w.style.transform = "translate(-50%, 0)"; });
 }
 function hideWidget() {
   if (!widgetEl) return;
@@ -64,41 +75,50 @@ function hideWidget() {
 }
 function setWidgetText(text) { ensureWidget(); widgetTextEl.textContent = text || ""; }
 function setWidgetMeta(text) { ensureWidget(); widgetMetaEl.textContent = text || ""; }
-function setWidgetPaused(paused) {
-  ensureWidget();
-  widgetIsPaused = paused;
-  widgetPauseBtn.textContent = paused ? "▶" : "⏸";
-}
+function setWidgetPaused(paused) { ensureWidget(); widgetIsPaused = paused; widgetPauseBtn.textContent = paused ? "▶" : "⏸"; }
 
-// ---------- CSS Highlight API: highlight current sentence in page ----------
-let chunkHighlight = null;
-let savedSelectionText = "";
+// ---------- CSS Highlight API (sentence + word karaoke) ----------
+let sentenceHighlight = null;
+let wordHighlight = null;
+let karaokeTimer = null;
+
 function initHighlight() {
-  if (chunkHighlight || !CSS.highlights) return;
+  if (sentenceHighlight || !CSS.highlights) return;
   try {
-    chunkHighlight = new Highlight();
-    CSS.highlights.set("kokoro-current", chunkHighlight);
+    sentenceHighlight = new Highlight();
+    wordHighlight = new Highlight();
+    CSS.highlights.set("kokoro-sentence", sentenceHighlight);
+    CSS.highlights.set("kokoro-word", wordHighlight);
     const style = document.createElement("style");
     style.id = "__kokoro_highlight_css__";
-    style.textContent = `::highlight(kokoro-current) {
-      background-color: rgba(250, 204, 21, 0.45);
-      color: inherit;
-      box-shadow: 0 0 0 2px rgba(250, 204, 21, 0.25);
-      border-radius: 2px;
-    }`;
+    style.textContent = `
+      ::highlight(kokoro-sentence) {
+        background-color: rgba(250, 204, 21, 0.25);
+        border-radius: 2px;
+      }
+      ::highlight(kokoro-word) {
+        background-color: rgba(250, 204, 21, 0.65);
+        color: #0f172a;
+        border-radius: 2px;
+      }
+    `;
     document.documentElement.appendChild(style);
   } catch {}
 }
-function clearChunkHighlight() {
-  if (chunkHighlight) chunkHighlight.clear();
+function clearAllHighlights() {
+  sentenceHighlight?.clear();
+  wordHighlight?.clear();
+  if (karaokeTimer) { clearInterval(karaokeTimer); karaokeTimer = null; }
 }
 
-// Walk text nodes, find substring, build a Range
-function findRangeForText(needle) {
-  if (!needle || !document.body) return null;
+// Walk text nodes to find the substring and return a Range.
+// Returns { range, nodes: [{node, start, raw}], textStart, textEnd } so we can
+// build sub-ranges for karaoke without re-scanning the DOM.
+function findRangeForText(needle, root = document.body) {
+  if (!needle || !root) return null;
   const target = needle.replace(/\s+/g, " ").trim();
   if (!target) return null;
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode(n) {
       if (!n.nodeValue || !n.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
       const p = n.parentElement;
@@ -108,35 +128,29 @@ function findRangeForText(needle) {
       return NodeFilter.FILTER_ACCEPT;
     },
   });
-  // Concatenate text with index map
-  const parts = [];
-  const map = []; // { node, start (in concat) }
+  const nodes = [];
   let concat = "";
   let n;
   while ((n = walker.nextNode())) {
     const v = n.nodeValue.replace(/\s+/g, " ");
-    map.push({ node: n, start: concat.length, raw: n.nodeValue });
+    nodes.push({ node: n, start: concat.length, raw: n.nodeValue, norm: v });
     concat += v;
   }
   const idx = concat.indexOf(target);
   if (idx < 0) return null;
-  const endIdx = idx + target.length;
 
-  function locate(absIdx) {
-    for (let i = 0; i < map.length; i++) {
-      const m = map[i];
-      const next = i + 1 < map.length ? map[i + 1].start : Infinity;
+  const locate = (absIdx) => {
+    for (let i = 0; i < nodes.length; i++) {
+      const m = nodes[i];
+      const next = i + 1 < nodes.length ? nodes[i + 1].start : Infinity;
       if (absIdx >= m.start && absIdx <= next) {
-        // Map normalized offset to raw offset (best effort)
         const normOffset = absIdx - m.start;
         const raw = m.raw;
-        let normSeen = 0;
-        let rawOffset = 0;
-        let prevWasSpace = false;
+        let normSeen = 0, rawOffset = 0, prevWasSpace = false;
         for (; rawOffset < raw.length && normSeen < normOffset; rawOffset++) {
           const c = raw[rawOffset];
           if (/\s/.test(c)) {
-            if (!prevWasSpace) { normSeen++; }
+            if (!prevWasSpace) normSeen++;
             prevWasSpace = true;
           } else {
             normSeen++;
@@ -146,140 +160,154 @@ function findRangeForText(needle) {
         return { node: m.node, offset: Math.min(rawOffset, raw.length) };
       }
     }
-    const last = map[map.length - 1];
+    const last = nodes[nodes.length - 1];
     return { node: last.node, offset: last.raw.length };
-  }
+  };
   try {
     const s = locate(idx);
-    const e = locate(endIdx);
+    const e = locate(idx + target.length);
     const r = document.createRange();
     r.setStart(s.node, s.offset);
     r.setEnd(e.node, e.offset);
-    return r;
-  } catch {
-    return null;
-  }
+    return { range: r, nodes, textStart: idx, textEnd: idx + target.length };
+  } catch { return null; }
 }
 
-function highlightChunk(text) {
-  initHighlight();
-  if (!chunkHighlight) return;
-  chunkHighlight.clear();
-  const r = findRangeForText(text);
-  if (r) {
-    chunkHighlight.add(r);
-    // Scroll into view smoothly
-    try {
-      const rect = r.getBoundingClientRect();
-      if (rect.top < 80 || rect.bottom > window.innerHeight - 120) {
-        r.startContainer.parentElement?.scrollIntoView({ behavior: "smooth", block: "center" });
+function startKaraoke(found, words, durationMs) {
+  if (!found || !words?.length || !wordHighlight) return;
+  if (karaokeTimer) clearInterval(karaokeTimer);
+  // Compute cumulative character offsets of each word relative to the sentence start
+  const sentenceText = words.join(" ");
+  let offset = 0;
+  const wordSpans = words.map((w) => {
+    const start = offset;
+    const end = start + w.length;
+    offset = end + 1; // +1 for the space
+    return { start, end };
+  });
+  const perWord = Math.max(60, durationMs / words.length);
+  const startMs = performance.now();
+
+  karaokeTimer = setInterval(() => {
+    const elapsed = performance.now() - startMs;
+    const idx = Math.min(words.length - 1, Math.floor(elapsed / perWord));
+    const { start, end } = wordSpans[idx];
+    const absStart = found.textStart + start;
+    const absEnd = found.textStart + end;
+    // Build a sub-range
+    const locate = (abs) => {
+      for (let i = 0; i < found.nodes.length; i++) {
+        const m = found.nodes[i];
+        const next = i + 1 < found.nodes.length ? found.nodes[i + 1].start : Infinity;
+        if (abs >= m.start && abs <= next) {
+          const normOff = abs - m.start;
+          const raw = m.raw;
+          let seen = 0, rawOff = 0, prev = false;
+          for (; rawOff < raw.length && seen < normOff; rawOff++) {
+            const c = raw[rawOff];
+            if (/\s/.test(c)) { if (!prev) seen++; prev = true; }
+            else { seen++; prev = false; }
+          }
+          return { node: m.node, offset: Math.min(rawOff, raw.length) };
+        }
       }
+      const last = found.nodes[found.nodes.length - 1];
+      return { node: last.node, offset: last.raw.length };
+    };
+    try {
+      const s = locate(absStart);
+      const e = locate(absEnd);
+      const r = document.createRange();
+      r.setStart(s.node, s.offset);
+      r.setEnd(e.node, e.offset);
+      wordHighlight.clear();
+      wordHighlight.add(r);
     } catch {}
-  }
+    if (elapsed > durationMs) clearInterval(karaokeTimer);
+  }, 50);
 }
 
-// ---------- Video PiP (true OS-level floating window) ----------
-let canvas = null;
-let ctx = null;
-let video = null;
-let stream = null;
-let currentText = "Loading…";
-let currentMeta = "Kokoro Reader";
-let currentIndex = 0;
-let currentTotal = 0;
-let isPipPaused = false;
-let drawTimer = null;
-let pulsePhase = 0;
+function highlightSentence(text, durationMs = 0) {
+  initHighlight();
+  if (!sentenceHighlight) return;
+  sentenceHighlight.clear();
+  wordHighlight?.clear();
+  if (karaokeTimer) { clearInterval(karaokeTimer); karaokeTimer = null; }
+  const found = findRangeForText(text, lastReadRoot || document.body);
+  if (!found) return;
+  sentenceHighlight.add(found.range);
+  try {
+    const rect = found.range.getBoundingClientRect();
+    if (rect.top < 80 || rect.bottom > window.innerHeight - 120) {
+      found.range.startContainer.parentElement?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  } catch {}
+  const words = text.split(/\s+/).filter(Boolean);
+  if (durationMs > 0 && words.length > 1) startKaraoke(found, words, durationMs);
+}
+
+// ---------- Video PiP ----------
+let canvas = null, ctx = null, video = null, stream = null, drawTimer = null;
+let currentText = "Loading…", currentMeta = "Kokoro Reader";
+let currentIndex = 0, currentTotal = 0, isPipPaused = false, pulsePhase = 0;
 
 function ensureVideoStack() {
   if (canvas) return;
   canvas = document.createElement("canvas");
-  canvas.width = 720;
-  canvas.height = 420;
+  canvas.width = 720; canvas.height = 420;
   ctx = canvas.getContext("2d");
   video = document.createElement("video");
-  video.muted = true;
-  video.playsInline = true;
+  video.muted = true; video.playsInline = true;
   video.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;";
   document.documentElement.appendChild(video);
   stream = canvas.captureStream(15);
   video.srcObject = stream;
 }
-
-function roundedRect(ctx, x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
-  ctx.closePath();
-}
+function roundedRect(c,x,y,w,h,r){c.beginPath();c.moveTo(x+r,y);c.arcTo(x+w,y,x+w,y+h,r);c.arcTo(x+w,y+h,x,y+h,r);c.arcTo(x,y+h,x,y,r);c.arcTo(x,y,x+w,y,r);c.closePath();}
 
 function drawFrame() {
   if (!ctx) return;
   const W = canvas.width, H = canvas.height;
-
-  // Background
   const grad = ctx.createLinearGradient(0, 0, 0, H);
-  grad.addColorStop(0, "#0b1220");
-  grad.addColorStop(1, "#1e293b");
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, W, H);
+  grad.addColorStop(0, "#0b1220"); grad.addColorStop(1, "#1e293b");
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
 
-  // Subtle top accent
   const accent = ctx.createLinearGradient(0, 0, W, 0);
   accent.addColorStop(0, "rgba(37,99,235,0)");
   accent.addColorStop(0.5, "rgba(124,58,237,0.4)");
   accent.addColorStop(1, "rgba(37,99,235,0)");
-  ctx.fillStyle = accent;
-  ctx.fillRect(0, 0, W, 2);
+  ctx.fillStyle = accent; ctx.fillRect(0, 0, W, 2);
 
-  // Header bar: pulsing dot + status + counter
   pulsePhase = (pulsePhase + 0.04) % (Math.PI * 2);
   const pulseAlpha = isPipPaused ? 0.4 : 0.5 + 0.5 * Math.sin(pulsePhase);
   ctx.fillStyle = isPipPaused ? "#f59e0b" : `rgba(34, 197, 94, ${pulseAlpha})`;
-  ctx.beginPath();
-  ctx.arc(36, 36, 6, 0, Math.PI * 2);
-  ctx.fill();
+  ctx.beginPath(); ctx.arc(36, 36, 6, 0, Math.PI * 2); ctx.fill();
 
   ctx.fillStyle = "#cbd5e1";
   ctx.font = "600 13px -apple-system, system-ui, sans-serif";
-  ctx.textBaseline = "middle";
-  ctx.textAlign = "left";
+  ctx.textBaseline = "middle"; ctx.textAlign = "left";
   const status = isPipPaused ? "PAUSED" : (currentTotal ? "READING" : "STANDBY");
   ctx.fillText(status, 52, 36);
 
   if (currentTotal) {
-    ctx.textAlign = "right";
-    ctx.fillStyle = "#94a3b8";
+    ctx.textAlign = "right"; ctx.fillStyle = "#94a3b8";
     ctx.fillText(`${currentIndex + 1} / ${currentTotal}`, W - 32, 36);
   }
 
-  // Divider
-  ctx.fillStyle = "rgba(255,255,255,0.06)";
-  ctx.fillRect(32, 60, W - 64, 1);
+  ctx.fillStyle = "rgba(255,255,255,0.06)"; ctx.fillRect(32, 60, W - 64, 1);
 
-  // Main text — larger, centered vertically in body
   ctx.fillStyle = "#f8fafc";
   ctx.font = "500 30px -apple-system, system-ui, sans-serif";
-  ctx.textAlign = "left";
-  ctx.textBaseline = "top";
+  ctx.textAlign = "left"; ctx.textBaseline = "top";
 
-  const padding = 36;
-  const maxWidth = W - padding * 2;
-  const lineHeight = 42;
+  const padding = 36, maxWidth = W - padding * 2, lineHeight = 42;
   const words = (currentText || "").split(/\s+/);
   const lines = [];
   let line = "";
   for (const w of words) {
     const test = line ? line + " " + w : w;
-    if (ctx.measureText(test).width > maxWidth && line) {
-      lines.push(line);
-      line = w;
-    } else {
-      line = test;
-    }
+    if (ctx.measureText(test).width > maxWidth && line) { lines.push(line); line = w; }
+    else line = test;
   }
   if (line) lines.push(line);
   const maxLines = 6;
@@ -287,142 +315,197 @@ function drawFrame() {
   if (lines.length > maxLines) visible[maxLines - 1] += "…";
 
   const blockHeight = visible.length * lineHeight;
-  const bodyTop = 80;
-  const bodyBottom = H - 40;
-  const bodyHeight = bodyBottom - bodyTop;
-  const startY = bodyTop + Math.max(0, (bodyHeight - blockHeight) / 2);
+  const bodyTop = 80, bodyBottom = H - 40;
+  const startY = bodyTop + Math.max(0, ((bodyBottom - bodyTop) - blockHeight) / 2);
+  for (let i = 0; i < visible.length; i++) ctx.fillText(visible[i], padding, startY + i * lineHeight);
 
-  for (let i = 0; i < visible.length; i++) {
-    ctx.fillText(visible[i], padding, startY + i * lineHeight);
-  }
-
-  // Progress bar at the very bottom
   if (currentTotal) {
-    const barY = H - 16;
-    const barH = 4;
+    const barY = H - 16, barH = 4;
     ctx.fillStyle = "rgba(255,255,255,0.08)";
-    roundedRect(ctx, 32, barY, W - 64, barH, 2);
-    ctx.fill();
-    const pct = currentTotal ? (currentIndex + 1) / currentTotal : 0;
+    roundedRect(ctx, 32, barY, W - 64, barH, 2); ctx.fill();
+    const pct = (currentIndex + 1) / currentTotal;
     const fillW = (W - 64) * pct;
     const barGrad = ctx.createLinearGradient(32, 0, 32 + fillW, 0);
-    barGrad.addColorStop(0, "#2563eb");
-    barGrad.addColorStop(1, "#7c3aed");
+    barGrad.addColorStop(0, "#2563eb"); barGrad.addColorStop(1, "#7c3aed");
     ctx.fillStyle = barGrad;
-    roundedRect(ctx, 32, barY, fillW, barH, 2);
-    ctx.fill();
+    roundedRect(ctx, 32, barY, fillW, barH, 2); ctx.fill();
   }
 }
 
-function startDrawLoop() {
-  if (drawTimer) return;
-  drawTimer = setInterval(drawFrame, 100); // ~10fps; pulsing dot needs more than 1Hz
-}
-function stopDrawLoop() {
-  if (drawTimer) { clearInterval(drawTimer); drawTimer = null; }
-}
+function startDrawLoop() { if (!drawTimer) drawTimer = setInterval(drawFrame, 100); }
+function stopDrawLoop() { if (drawTimer) { clearInterval(drawTimer); drawTimer = null; } }
 
 async function openMiniPlayer() {
-  ensureVideoStack();
-  drawFrame();
-  startDrawLoop();
+  ensureVideoStack(); drawFrame(); startDrawLoop();
   try { await video.play(); } catch {}
   if (document.pictureInPictureElement === video) return;
   try {
     await video.requestPictureInPicture();
     if ("mediaSession" in navigator) {
       navigator.mediaSession.metadata = new MediaMetadata({ title: "Kokoro Reader", artist: "Reading aloud" });
-      navigator.mediaSession.setActionHandler("pause", () => {
-        chrome.runtime.sendMessage({ target: "offscreen", type: "pause" }).catch(() => {});
-      });
-      navigator.mediaSession.setActionHandler("play", () => {
-        chrome.runtime.sendMessage({ target: "offscreen", type: "resume" }).catch(() => {});
-      });
-      navigator.mediaSession.setActionHandler("stop", () => {
-        chrome.runtime.sendMessage({ target: "offscreen", type: "stop" }).catch(() => {});
-      });
+      navigator.mediaSession.setActionHandler("pause", () => chrome.runtime.sendMessage({ target: "offscreen", type: "pause" }).catch(()=>{}));
+      navigator.mediaSession.setActionHandler("play", () => chrome.runtime.sendMessage({ target: "offscreen", type: "resume" }).catch(()=>{}));
+      navigator.mediaSession.setActionHandler("stop", () => chrome.runtime.sendMessage({ target: "offscreen", type: "stop" }).catch(()=>{}));
+      navigator.mediaSession.setActionHandler("previoustrack", () => chrome.runtime.sendMessage({ target: "offscreen", type: "skip", payload: { delta: -1 } }).catch(()=>{}));
+      navigator.mediaSession.setActionHandler("nexttrack", () => chrome.runtime.sendMessage({ target: "offscreen", type: "skip", payload: { delta: 1 } }).catch(()=>{}));
     }
     video.addEventListener("leavepictureinpicture", () => stopDrawLoop(), { once: true });
-  } catch (e) {
-    alert("Couldn't open mini player: " + e.message);
-  }
+  } catch (e) { alert("Couldn't open mini player: " + e.message); }
 }
 
-// ---------- Keyboard shortcuts ----------
-function startRead() {
-  const text = (window.getSelection()?.toString() || document.body?.innerText?.slice(0, 5000) || "").trim();
-  if (!text) return;
-  savedSelectionText = window.getSelection()?.toString().trim() || "";
+// ---------- Reader mode / main-content extraction ----------
+// Simple Readability-ish heuristic — find the element with the most paragraph text.
+function extractMainContent() {
+  // Strong hints first
+  const hints = [
+    "article",
+    "main",
+    "[role=main]",
+    "[role=article]",
+    "[itemprop=articleBody]",
+  ];
+  for (const sel of hints) {
+    const el = document.querySelector(sel);
+    if (el) {
+      const t = (el.innerText || "").trim();
+      if (t.length > 300) return { text: t, root: el };
+    }
+  }
+  // Fallback: pick container with most <p> text
+  const ps = Array.from(document.querySelectorAll("p"));
+  const scores = new Map();
+  for (const p of ps) {
+    const len = (p.innerText || "").trim().length;
+    if (len < 40) continue;
+    let parent = p.parentElement;
+    if (!parent) continue;
+    scores.set(parent, (scores.get(parent) || 0) + len);
+  }
+  let best = null, bestScore = 0;
+  for (const [el, s] of scores) {
+    if (s > bestScore) { best = el; bestScore = s; }
+  }
+  if (best && bestScore > 300) return { text: (best.innerText || "").trim(), root: best };
+  return null;
+}
+
+// ---------- Continuous reading ----------
+let continuousMode = false;
+let lastReadRoot = null; // element used for last reading (for highlight scoping & next-paragraph detection)
+let lastReadText = "";
+
+function nextParagraphAfter(text, root) {
+  // Find a <p> in root whose text we haven't read yet — pick the one immediately after
+  // the paragraph that contained the last sentence (approximate by finding the last
+  // sentence in the DOM and walking forward).
+  const tail = text.slice(-100).trim();
+  const ps = Array.from((root || document.body).querySelectorAll("p, li, h2, h3, blockquote"));
+  let anchor = -1;
+  for (let i = 0; i < ps.length; i++) {
+    if (ps[i].innerText.includes(tail.slice(0, 60))) { anchor = i; break; }
+  }
+  if (anchor < 0) return null;
+  for (let i = anchor + 1; i < ps.length; i++) {
+    const t = (ps[i].innerText || "").trim();
+    if (t.length > 20) return t;
+  }
+  return null;
+}
+
+// ---------- Triggers ----------
+function startRead(text, opts = {}) {
+  if (!text || !text.trim()) return;
+  lastReadText = text;
   setWidgetMeta("Generating…");
   setWidgetText("");
   setWidgetPaused(false);
   showWidget();
-  chrome.runtime.sendMessage({ target: "background", type: "read", text }).catch(() => {});
+  chrome.runtime.sendMessage({ target: "background", type: "read", text, opts }).catch(() => {});
 }
 
+function readSelectionOrMain() {
+  const sel = (window.getSelection()?.toString() || "").trim();
+  if (sel) {
+    // Determine root for highlight scoping — common ancestor of selection
+    try {
+      const range = window.getSelection().getRangeAt(0);
+      lastReadRoot = range.commonAncestorContainer.nodeType === 1
+        ? range.commonAncestorContainer
+        : range.commonAncestorContainer.parentElement;
+    } catch { lastReadRoot = null; }
+    startRead(sel);
+    return;
+  }
+  // No selection — try to auto-extract main content
+  const main = extractMainContent();
+  if (main) { lastReadRoot = main.root; startRead(main.text); return; }
+  // Last fallback: read visible body text
+  const body = (document.body?.innerText || "").slice(0, 5000).trim();
+  if (body) { lastReadRoot = document.body; startRead(body); }
+}
+
+// ---------- Keyboard ----------
 document.addEventListener("keydown", (e) => {
   if (!e.altKey || !e.shiftKey) return;
-  if (e.code === "KeyS") { e.preventDefault(); startRead(); }
+  if (e.code === "KeyS") { e.preventDefault(); readSelectionOrMain(); }
   else if (e.code === "KeyM") { e.preventDefault(); openMiniPlayer(); }
   else if (e.code === "KeyX") {
-    e.preventDefault();
+    e.preventDefault(); continuousMode = false;
     chrome.runtime.sendMessage({ target: "offscreen", type: "stop" }).catch(() => {});
   } else if (e.code === "KeyP") {
     e.preventDefault();
     chrome.runtime.sendMessage({ target: "background", type: "toggle-pause" }).catch(() => {});
+  } else if (e.code === "ArrowRight") {
+    e.preventDefault();
+    chrome.runtime.sendMessage({ target: "offscreen", type: "skip", payload: { delta: 1 } }).catch(() => {});
+  } else if (e.code === "ArrowLeft") {
+    e.preventDefault();
+    chrome.runtime.sendMessage({ target: "offscreen", type: "skip", payload: { delta: -1 } }).catch(() => {});
+  } else if (e.code === "KeyC") {
+    e.preventDefault();
+    continuousMode = !continuousMode;
+    setWidgetMeta(continuousMode ? "Continuous ON" : "Continuous OFF");
+    showWidget();
+    setTimeout(() => { if (continuousMode) setWidgetMeta("Reading…"); }, 1200);
   }
 });
 
-// ---------- Broadcast handling ----------
+// ---------- Message handlers ----------
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg?.target === "content" && msg.type === "open-pip-from-popup") {
-    openMiniPlayer().catch(() => {
-      alert("Could not open Picture-in-Picture. Try pressing ⌥⇧M on the page directly.");
-    });
-    return;
-  }
-  if (msg?.target === "content" && msg.type === "get-selection") {
-    sendResponse((window.getSelection()?.toString() || "").trim());
-    return;
-  }
-  if (msg?.target === "content" && msg.type === "read-from-popup") {
-    startRead();
+  if (msg?.target === "content") {
+    if (msg.type === "open-pip-from-popup") { openMiniPlayer().catch(() => {}); return; }
+    if (msg.type === "get-selection") { sendResponse((window.getSelection()?.toString() || "").trim()); return; }
+    if (msg.type === "read-from-popup") { readSelectionOrMain(); return; }
     return;
   }
   if (msg?.target !== "any") return;
   if (msg.type === "chunk") {
-    const { text, index, total } = msg.payload;
-    currentText = text;
-    currentIndex = index;
-    currentTotal = total;
-    isPipPaused = false;
+    const { text, index, total, durationMs } = msg.payload;
+    currentText = text; currentIndex = index; currentTotal = total; isPipPaused = false;
     drawFrame();
     setWidgetMeta(`${index + 1} / ${total}`);
     setWidgetText(text);
     setWidgetPaused(false);
     showWidget();
-    highlightChunk(text);
+    highlightSentence(text, durationMs || 0);
   } else if (msg.type === "start") {
-    currentTotal = msg.payload.totalChunks;
-    currentIndex = 0;
-    isPipPaused = false;
+    currentTotal = msg.payload.totalChunks; currentIndex = 0; isPipPaused = false;
     drawFrame();
     setWidgetMeta("Reading…");
     showWidget();
-  } else if (msg.type === "paused") {
-    isPipPaused = true;
-    setWidgetPaused(true);
-    drawFrame();
-  } else if (msg.type === "resumed") {
-    isPipPaused = false;
-    setWidgetPaused(false);
-    drawFrame();
-  } else if (msg.type === "done" || msg.type === "stopped") {
-    currentText = msg.type === "stopped" ? "Stopped" : "Done";
-    currentTotal = 0;
-    isPipPaused = false;
-    drawFrame();
-    hideWidget();
-    clearChunkHighlight();
+  } else if (msg.type === "paused") { isPipPaused = true; setWidgetPaused(true); drawFrame(); }
+  else if (msg.type === "resumed") { isPipPaused = false; setWidgetPaused(false); drawFrame(); }
+  else if (msg.type === "done") {
+    currentText = "Done"; currentTotal = 0; isPipPaused = false;
+    drawFrame(); hideWidget(); clearAllHighlights();
+    if (continuousMode) {
+      const next = nextParagraphAfter(lastReadText, lastReadRoot);
+      if (next) setTimeout(() => startRead(next), 250);
+      else continuousMode = false;
+    }
+  } else if (msg.type === "stopped") {
+    currentText = "Stopped"; currentTotal = 0; isPipPaused = false;
+    drawFrame(); hideWidget(); clearAllHighlights();
+    continuousMode = false;
   }
 });
