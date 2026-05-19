@@ -60,6 +60,13 @@ chrome.action.getBadgeText({}).then((t) => {
   else if (t === "ERR") setStatus("error", "Error");
 });
 
+// Listen for live error status from background
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg?.target === "background" && msg.type === "status" && msg.status === "error") {
+    setStatus("error", "Error");
+  }
+});
+
 document.getElementById("read").addEventListener("click", async () => {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (tab?.id) chrome.tabs.sendMessage(tab.id, { target: "content", type: "read-from-popup" }).catch(() => {});
@@ -69,15 +76,31 @@ document.getElementById("read").addEventListener("click", async () => {
 let paused = false;
 const pauseBtn = document.getElementById("pause");
 pauseBtn.addEventListener("click", async () => {
-  paused = !paused;
-  pauseBtn.textContent = paused ? "▶ Resume" : "⏸ Pause";
-  await chrome.runtime.sendMessage({ target: "offscreen", type: paused ? "pause" : "resume" });
+  try {
+    await chrome.runtime.sendMessage({ target: "background", type: "toggle-pause" });
+    paused = !paused;
+    pauseBtn.textContent = paused ? "▶ Resume" : "⏸ Pause";
+  } catch (e) { console.warn("pause failed:", e); }
 });
 
 document.getElementById("stop").addEventListener("click", async () => {
-  paused = false; pauseBtn.textContent = "⏸ Pause";
-  await chrome.runtime.sendMessage({ target: "offscreen", type: "stop" });
+  try {
+    await chrome.runtime.sendMessage({ target: "background", type: "stop" });
+    paused = false; pauseBtn.textContent = "⏸ Pause";
+  } catch (e) { console.warn("stop failed:", e); }
 });
+
+// Platform-aware modifier label (Mac: ⌥⇧, Win/Linux: Alt+Shift+)
+const mod = /Mac/i.test(navigator.userAgent) ? "⌥⇧" : "Alt+Shift+";
+document.querySelector("#hint .kbd-row").innerHTML = `
+  <kbd>${mod}S</kbd> read &nbsp;
+  <kbd>${mod}X</kbd> stop &nbsp;
+  <kbd>${mod}P</kbd> pause &nbsp;
+  <kbd>${mod}M</kbd> PiP<br/>
+  <kbd>${mod}←</kbd> prev &nbsp;
+  <kbd>${mod}→</kbd> next &nbsp;
+  <kbd>${mod}C</kbd> continuous
+`;
 
 document.getElementById("pip").addEventListener("click", async () => {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -86,11 +109,18 @@ document.getElementById("pip").addEventListener("click", async () => {
 });
 
 // Voice preview button — uses Web Speech API for instant audible preview
+async function ensurePopupVoices() {
+  if (speechSynthesis.getVoices().length > 0) return;
+  await new Promise((r) => {
+    const t = setTimeout(r, 500);
+    speechSynthesis.addEventListener("voiceschanged", () => { clearTimeout(t); r(); }, { once: true });
+  });
+}
 const previewBtn = document.getElementById("preview");
-previewBtn.addEventListener("click", () => {
+previewBtn.addEventListener("click", async () => {
+  await ensurePopupVoices();
   try { speechSynthesis.cancel(); } catch {}
   const u = new SpeechSynthesisUtterance("Hello, this is a voice preview.");
-  // Try to pick a matching language for the chosen Kokoro voice prefix
   const id = voiceSel.value;
   const wantUK = id.startsWith("b");
   const all = speechSynthesis.getVoices();

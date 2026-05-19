@@ -27,7 +27,11 @@ let audioCtx = null;
 let currentSource = null;
 
 function getCtx() {
-  if (!audioCtx || audioCtx.state === "closed") audioCtx = new AudioContext({ sampleRate: 24000 });
+  if (!audioCtx || audioCtx.state === "closed") {
+    audioCtx = new AudioContext({ sampleRate: 24000 });
+  } else if (audioCtx.state === "suspended") {
+    audioCtx.resume().catch(() => {});
+  }
   return audioCtx;
 }
 
@@ -65,14 +69,20 @@ function cleanText(raw) {
     .replace(/\bwww\.\S+/gi, " ")
     .replace(/\b[\w.+-]+@[\w.-]+\.\w+/g, " ")
     .replace(/[*_`]{1,3}([^*_`\n]+)[*_`]{1,3}/g, "$1")
-    .replace(/\[[^\]]{1,40}\]/g, " ")
+    // numeric footnotes like [1], [12], [124] — strip silently
+    .replace(/\[\d{1,3}\]/g, " ")
+    // common bracketed editorial notes — strip
+    .replace(/\[(?:citation needed|sic|edit|note|ref)\]/gi, " ")
     .replace(/[‘’]/g, "'")
     .replace(/[“”]/g, '"')
     .replace(/\s*[—–]\s*/g, ", ")
     .replace(/…/g, ". ")
     .replace(/[•·●◦▪►▸→⇒]/g, " ")
     .replace(/[ \t]+/g, " ")
-    .replace(/\n{2,}/g, ". ")
+    // Treat blank-line breaks as paragraph endings only when not already
+    // terminated by punctuation, avoiding spurious periods inside poetry/lists.
+    .replace(/([^.!?:;])\n{2,}/g, "$1. ")
+    .replace(/\n+/g, " ")
     .replace(/\s+\./g, ".")
     .trim();
 }
@@ -162,7 +172,16 @@ function pickFallbackVoice() {
   );
 }
 
-function fallbackSpeak(text) {
+async function ensureVoicesLoaded() {
+  if (speechSynthesis.getVoices().length > 0) return;
+  await new Promise((r) => {
+    const t = setTimeout(r, 500);
+    speechSynthesis.addEventListener("voiceschanged", () => { clearTimeout(t); r(); }, { once: true });
+  });
+}
+
+async function fallbackSpeak(text) {
+  await ensureVoicesLoaded();
   return new Promise((resolve) => {
     const u = new SpeechSynthesisUtterance(text);
     const v = pickFallbackVoice();
@@ -199,7 +218,8 @@ async function startSession({ text, voice, speed = 1.0, dialogueVoice = null }) 
     });
     if (!ready) {
       _relay("[kokoro] still loading — fallback");
-      _broadcast("chunk", { text: cleaned, index: 0, total: 1, durationMs: 0 });
+      // durationMs: -1 signals "unknown / don't karaoke" to the content script.
+      _broadcast("chunk", { text: cleaned, index: 0, total: 1, durationMs: -1 });
       await fallbackSpeak(cleaned);
       _broadcast("done", {});
       _status("idle");

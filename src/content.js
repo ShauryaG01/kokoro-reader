@@ -28,7 +28,7 @@ function ensureWidget() {
   const btn = (id, label, title, color) => `<button id="${id}" type="button" title="${title}" style="all:initial;cursor:pointer;width:26px;height:26px;border-radius:50%;background:${color};display:inline-flex;align-items:center;justify-content:center;color:#f1f5f9;font:12px/1 -apple-system,system-ui,sans-serif;flex-shrink:0;">${label}</button>`;
   widgetEl.innerHTML = `
     <span id="__kkr_meta__" style="all:initial;font:600 10px/1 -apple-system,system-ui,sans-serif;color:#94a3b8;text-transform:uppercase;letter-spacing:0.06em;white-space:nowrap;flex-shrink:0;"></span>
-    <span id="__kkr_text__" style="all:initial;font:13.5px/1.4 -apple-system,system-ui,sans-serif;color:#f1f5f9;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;" title="Click to skip ahead"></span>
+    <span id="__kkr_text__" style="all:initial;font:13.5px/1.4 -apple-system,system-ui,sans-serif;color:#f1f5f9;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;"></span>
     ${btn("__kkr_prev__","⏮","Previous sentence","rgba(255,255,255,0.08)")}
     ${btn("__kkr_pause__","⏸","Pause/Resume","rgba(255,255,255,0.08)")}
     ${btn("__kkr_next__","⏭","Next sentence","rgba(255,255,255,0.08)")}
@@ -41,18 +41,20 @@ function ensureWidget() {
   widgetPauseBtn = widgetEl.querySelector("#__kkr_pause__");
 
   widgetPauseBtn.addEventListener("click", () => {
-    chrome.runtime.sendMessage({ target: "offscreen", type: widgetIsPaused ? "resume" : "pause" }).catch(() => {});
+    // Route through background so it can update its own state + badge.
+    chrome.runtime.sendMessage({ target: "background", type: "toggle-pause" }).catch(() => {});
+    // Optimistic UI; will be re-confirmed by the paused/resumed broadcast.
     widgetIsPaused = !widgetIsPaused;
     widgetPauseBtn.textContent = widgetIsPaused ? "▶" : "⏸";
   });
   widgetEl.querySelector("#__kkr_prev__").addEventListener("click", () => {
-    chrome.runtime.sendMessage({ target: "offscreen", type: "skip", payload: { delta: -1 } }).catch(() => {});
+    chrome.runtime.sendMessage({ target: "background", type: "skip", payload: { delta: -1 } }).catch(() => {});
   });
   widgetEl.querySelector("#__kkr_next__").addEventListener("click", () => {
-    chrome.runtime.sendMessage({ target: "offscreen", type: "skip", payload: { delta: 1 } }).catch(() => {});
+    chrome.runtime.sendMessage({ target: "background", type: "skip", payload: { delta: 1 } }).catch(() => {});
   });
   widgetEl.querySelector("#__kkr_stop__").addEventListener("click", () => {
-    chrome.runtime.sendMessage({ target: "offscreen", type: "stop" }).catch(() => {});
+    chrome.runtime.sendMessage({ target: "background", type: "stop" }).catch(() => {});
     continuousMode = false;
   });
   // Click the sentence text to skip to next
@@ -60,7 +62,7 @@ function ensureWidget() {
   widgetTextEl.addEventListener("mouseenter", () => { widgetTextEl.style.opacity = "0.75"; });
   widgetTextEl.addEventListener("mouseleave", () => { widgetTextEl.style.opacity = "1"; });
   widgetTextEl.addEventListener("click", () => {
-    chrome.runtime.sendMessage({ target: "offscreen", type: "skip", payload: { delta: 1 } }).catch(() => {});
+    chrome.runtime.sendMessage({ target: "background", type: "skip", payload: { delta: 1 } }).catch(() => {});
   });
   return widgetEl;
 }
@@ -114,9 +116,28 @@ function clearAllHighlights() {
   if (karaokeRaf) { cancelAnimationFrame(karaokeRaf); karaokeRaf = null; }
 }
 
-// Walk text nodes to find the substring and return a Range.
-// Returns { range, nodes: [{node, start, raw}], textStart, textEnd } so we can
-// build sub-ranges for karaoke without re-scanning the DOM.
+// Map an absolute character offset (in the normalized concat text) to the
+// underlying text node and raw character offset within that node.
+function locateOffset(nodes, absIdx) {
+  for (let i = 0; i < nodes.length; i++) {
+    const m = nodes[i];
+    const next = i + 1 < nodes.length ? nodes[i + 1].start : Infinity;
+    if (absIdx >= m.start && absIdx <= next) {
+      const normOffset = absIdx - m.start;
+      const raw = m.raw;
+      let normSeen = 0, rawOffset = 0, prev = false;
+      for (; rawOffset < raw.length && normSeen < normOffset; rawOffset++) {
+        const c = raw[rawOffset];
+        if (/\s/.test(c)) { if (!prev) normSeen++; prev = true; }
+        else { normSeen++; prev = false; }
+      }
+      return { node: m.node, offset: Math.min(rawOffset, raw.length) };
+    }
+  }
+  const last = nodes[nodes.length - 1];
+  return { node: last.node, offset: last.raw.length };
+}
+
 function findRangeForText(needle, root = document.body) {
   if (!needle || !root) return null;
   const target = needle.replace(/\s+/g, " ").trim();
@@ -135,40 +156,14 @@ function findRangeForText(needle, root = document.body) {
   let concat = "";
   let n;
   while ((n = walker.nextNode())) {
-    const v = n.nodeValue.replace(/\s+/g, " ");
-    nodes.push({ node: n, start: concat.length, raw: n.nodeValue, norm: v });
-    concat += v;
+    nodes.push({ node: n, start: concat.length, raw: n.nodeValue });
+    concat += n.nodeValue.replace(/\s+/g, " ");
   }
   const idx = concat.indexOf(target);
   if (idx < 0) return null;
-
-  const locate = (absIdx) => {
-    for (let i = 0; i < nodes.length; i++) {
-      const m = nodes[i];
-      const next = i + 1 < nodes.length ? nodes[i + 1].start : Infinity;
-      if (absIdx >= m.start && absIdx <= next) {
-        const normOffset = absIdx - m.start;
-        const raw = m.raw;
-        let normSeen = 0, rawOffset = 0, prevWasSpace = false;
-        for (; rawOffset < raw.length && normSeen < normOffset; rawOffset++) {
-          const c = raw[rawOffset];
-          if (/\s/.test(c)) {
-            if (!prevWasSpace) normSeen++;
-            prevWasSpace = true;
-          } else {
-            normSeen++;
-            prevWasSpace = false;
-          }
-        }
-        return { node: m.node, offset: Math.min(rawOffset, raw.length) };
-      }
-    }
-    const last = nodes[nodes.length - 1];
-    return { node: last.node, offset: last.raw.length };
-  };
   try {
-    const s = locate(idx);
-    const e = locate(idx + target.length);
+    const s = locateOffset(nodes, idx);
+    const e = locateOffset(nodes, idx + target.length);
     const r = document.createRange();
     r.setStart(s.node, s.offset);
     r.setEnd(e.node, e.offset);
@@ -189,30 +184,10 @@ function startKaraoke(found, words, durationMs) {
     offset += w.length + 1;
   }
 
-  // Locate once per word — much cheaper than scanning every tick.
-  const locate = (abs) => {
-    for (let i = 0; i < found.nodes.length; i++) {
-      const m = found.nodes[i];
-      const next = i + 1 < found.nodes.length ? found.nodes[i + 1].start : Infinity;
-      if (abs >= m.start && abs <= next) {
-        const normOff = abs - m.start;
-        const raw = m.raw;
-        let seen = 0, rawOff = 0, prev = false;
-        for (; rawOff < raw.length && seen < normOff; rawOff++) {
-          const c = raw[rawOff];
-          if (/\s/.test(c)) { if (!prev) seen++; prev = true; }
-          else { seen++; prev = false; }
-        }
-        return { node: m.node, offset: Math.min(rawOff, raw.length) };
-      }
-    }
-    const last = found.nodes[found.nodes.length - 1];
-    return { node: last.node, offset: last.raw.length };
-  };
   const ranges = wordSpans.map(({ start, end }) => {
     try {
-      const s = locate(found.textStart + start);
-      const e = locate(found.textStart + end);
+      const s = locateOffset(found.nodes, found.textStart + start);
+      const e = locateOffset(found.nodes, found.textStart + end);
       const r = document.createRange();
       r.setStart(s.node, s.offset); r.setEnd(e.node, e.offset);
       return r;
@@ -359,17 +334,29 @@ async function openMiniPlayer() {
     chrome.runtime.sendMessage({ target: "background", type: "pip-opened" }).catch(() => {});
     if ("mediaSession" in navigator) {
       navigator.mediaSession.metadata = new MediaMetadata({ title: "Kokoro Reader", artist: "Reading aloud" });
-      navigator.mediaSession.setActionHandler("pause", () => chrome.runtime.sendMessage({ target: "offscreen", type: "pause" }).catch(()=>{}));
-      navigator.mediaSession.setActionHandler("play", () => chrome.runtime.sendMessage({ target: "offscreen", type: "resume" }).catch(()=>{}));
-      navigator.mediaSession.setActionHandler("stop", () => chrome.runtime.sendMessage({ target: "offscreen", type: "stop" }).catch(()=>{}));
-      navigator.mediaSession.setActionHandler("previoustrack", () => chrome.runtime.sendMessage({ target: "offscreen", type: "skip", payload: { delta: -1 } }).catch(()=>{}));
-      navigator.mediaSession.setActionHandler("nexttrack", () => chrome.runtime.sendMessage({ target: "offscreen", type: "skip", payload: { delta: 1 } }).catch(()=>{}));
+      navigator.mediaSession.setActionHandler("pause", () => chrome.runtime.sendMessage({ target: "background", type: "toggle-pause" }).catch(()=>{}));
+      navigator.mediaSession.setActionHandler("play", () => chrome.runtime.sendMessage({ target: "background", type: "toggle-pause" }).catch(()=>{}));
+      navigator.mediaSession.setActionHandler("stop", () => chrome.runtime.sendMessage({ target: "background", type: "stop" }).catch(()=>{}));
+      navigator.mediaSession.setActionHandler("previoustrack", () => chrome.runtime.sendMessage({ target: "background", type: "skip", payload: { delta: -1 } }).catch(()=>{}));
+      navigator.mediaSession.setActionHandler("nexttrack", () => chrome.runtime.sendMessage({ target: "background", type: "skip", payload: { delta: 1 } }).catch(()=>{}));
     }
     video.addEventListener("leavepictureinpicture", () => {
       stopDrawLoop();
+      // Free the MediaStream tracks and video element so the page doesn't keep
+      // emitting frames in the background.
+      try { stream?.getTracks().forEach((t) => t.stop()); } catch {}
+      try { video.srcObject = null; } catch {}
+      try { video.remove(); } catch {}
+      canvas = null; ctx = null; video = null; stream = null;
       chrome.runtime.sendMessage({ target: "background", type: "pip-closed" }).catch(() => {});
     }, { once: true });
-  } catch (e) { alert("Couldn't open mini player: " + e.message); }
+  } catch (e) {
+    console.warn("[kokoro] PiP failed:", e?.message || e);
+    setWidgetMeta("PiP unavailable");
+    setWidgetText("Click the page first, then press ⌥⇧M");
+    showWidget();
+    setTimeout(() => hideWidget(), 3500);
+  }
 }
 
 // ---------- Reader mode / main-content extraction ----------
@@ -386,7 +373,7 @@ function extractMainContent() {
   for (const sel of hints) {
     const el = document.querySelector(sel);
     if (el) {
-      const t = (el.innerText || "").trim();
+      const t = (el.textContent || "").trim();
       if (t.length > 300) return { text: t, root: el };
     }
   }
@@ -394,7 +381,7 @@ function extractMainContent() {
   const ps = Array.from(document.querySelectorAll("p"));
   const scores = new Map();
   for (const p of ps) {
-    const len = (p.innerText || "").trim().length;
+    const len = (p.textContent || "").trim().length;
     if (len < 40) continue;
     let parent = p.parentElement;
     if (!parent) continue;
@@ -404,7 +391,7 @@ function extractMainContent() {
   for (const [el, s] of scores) {
     if (s > bestScore) { best = el; bestScore = s; }
   }
-  if (best && bestScore > 300) return { text: (best.innerText || "").trim(), root: best };
+  if (best && bestScore > 300) return { text: (best.textContent || "").trim(), root: best };
   return null;
 }
 
@@ -415,7 +402,7 @@ let lastReadText = "";
 
 function nextParagraphAfter(text, root) {
   // textContent is cheaper than innerText (no layout). Match on a short suffix.
-  const tail = text.slice(-100).trim().slice(0, 60);
+  const tail = text.trim().slice(-60);
   if (!tail) return null;
   const ps = Array.from((root || document.body).querySelectorAll("p, li, h2, h3, blockquote"));
   let anchor = -1;
@@ -458,7 +445,7 @@ function readSelectionOrMain() {
   const main = extractMainContent();
   if (main) { lastReadRoot = main.root; startRead(main.text); return; }
   // Last fallback: read visible body text
-  const body = (document.body?.innerText || "").slice(0, 5000).trim();
+  const body = (document.body?.textContent || "").slice(0, 5000).trim();
   if (body) { lastReadRoot = document.body; startRead(body); }
 }
 
@@ -469,16 +456,16 @@ document.addEventListener("keydown", (e) => {
   else if (e.code === "KeyM") { e.preventDefault(); openMiniPlayer(); }
   else if (e.code === "KeyX") {
     e.preventDefault(); continuousMode = false;
-    chrome.runtime.sendMessage({ target: "offscreen", type: "stop" }).catch(() => {});
+    chrome.runtime.sendMessage({ target: "background", type: "stop" }).catch(() => {});
   } else if (e.code === "KeyP") {
     e.preventDefault();
     chrome.runtime.sendMessage({ target: "background", type: "toggle-pause" }).catch(() => {});
   } else if (e.code === "ArrowRight") {
     e.preventDefault();
-    chrome.runtime.sendMessage({ target: "offscreen", type: "skip", payload: { delta: 1 } }).catch(() => {});
+    chrome.runtime.sendMessage({ target: "background", type: "skip", payload: { delta: 1 } }).catch(() => {});
   } else if (e.code === "ArrowLeft") {
     e.preventDefault();
-    chrome.runtime.sendMessage({ target: "offscreen", type: "skip", payload: { delta: -1 } }).catch(() => {});
+    chrome.runtime.sendMessage({ target: "background", type: "skip", payload: { delta: -1 } }).catch(() => {});
   } else if (e.code === "KeyC") {
     e.preventDefault();
     continuousMode = !continuousMode;
@@ -505,7 +492,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     setWidgetText(text);
     setWidgetPaused(false);
     showWidget();
-    highlightSentence(text, durationMs || 0);
+    // durationMs < 0 means fallback voice (timing unknown) — skip karaoke.
+  highlightSentence(text, durationMs > 0 ? durationMs : 0);
   } else if (msg.type === "start") {
     currentTotal = msg.payload.totalChunks; currentIndex = 0; isPipPaused = false;
     drawFrame();
@@ -518,8 +506,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     drawFrame(); hideWidget(); clearAllHighlights();
     if (continuousMode) {
       const next = nextParagraphAfter(lastReadText, lastReadRoot);
-      if (next) setTimeout(() => startRead(next), 250);
-      else continuousMode = false;
+      if (next) {
+        lastReadText = next;
+        // lastReadRoot stays the same — we continue reading within the same article container.
+        setTimeout(() => startRead(next), 250);
+      } else {
+        continuousMode = false;
+      }
     }
   } else if (msg.type === "stopped") {
     currentText = "Stopped"; currentTotal = 0; isPipPaused = false;

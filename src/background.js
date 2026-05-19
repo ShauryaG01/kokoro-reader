@@ -11,15 +11,23 @@ async function ensureOffscreen() {
 }
 
 let prewarmPending = false;
+let activeTabId = null;
+let isPaused = false;
+const pipTabs = new Set();
+const recent = new Map();
 
 async function send(type, payload) {
   await ensureOffscreen();
   const msg = { target: "offscreen", type, payload };
-  // Retry briefly in case offscreen's listener hasn't registered yet on cold start.
+  // Retry only on "Receiving end does not exist" (offscreen JS still booting).
   for (let i = 0; i < 10; i++) {
     try {
       return await chrome.runtime.sendMessage(msg);
     } catch (e) {
+      if (!/Receiving end|not exist|message port closed/i.test(String(e))) {
+        console.warn("[bg] send error:", type, e);
+        return;
+      }
       await new Promise((r) => setTimeout(r, 100));
     }
   }
@@ -33,67 +41,25 @@ async function prewarm() {
 chrome.runtime.onInstalled.addListener(prewarm);
 chrome.runtime.onStartup.addListener(prewarm);
 
-async function getSelectionFromTab(tabId) {
+// Context menu — recreate idempotently on install/update
+chrome.runtime.onInstalled.addListener(async () => {
+  try { await chrome.contextMenus.removeAll(); } catch {}
   try {
-    const [{ result } = {}] = await chrome.scripting.executeScript({
-      target: { tabId },
-      func: () => window.getSelection()?.toString() ?? "",
+    chrome.contextMenus.create({
+      id: "kokoro-read",
+      title: "Read aloud with Kokoro",
+      contexts: ["selection"],
     });
-    return (result || "").trim();
-  } catch {
-    return "";
-  }
-}
-
-async function readActiveTabSelection() {
-  // Try via content-script-relay (works without activeTab grant if content script is loaded)
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab?.id) return;
-  let text = "";
-  try {
-    text = (await chrome.tabs.sendMessage(tab.id, { target: "content", type: "get-selection" })) || "";
   } catch {}
-  if (!text) text = await getSelectionFromTab(tab.id);
-  if (!text) {
-    try {
-      const [{ result } = {}] = await chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        func: () => document.body?.innerText?.slice(0, 5000) ?? "",
-      });
-      text = (result || "").trim();
-    } catch { return; }
-  }
-  if (!text) return;
-  const { voice = "af_heart", speed = 1.0 } = await chrome.storage.local.get(["voice", "speed"]);
-  activeTabId = tab.id;
-  await send("speak", { text, voice, speed });
-}
-
-let activeTabId = null;
-
-chrome.runtime.onInstalled.addListener(() => {
-  chrome.contextMenus.create({
-    id: "kokoro-read",
-    title: "Read aloud with Kokoro",
-    contexts: ["selection"],
-  });
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== "kokoro-read" || !info.selectionText) return;
-  const { voice = "af_heart", speed = 1.0, dialogueVoice = null } = await chrome.storage.local.get(["voice", "speed", "dialogueVoice"]);
+  const { voice = "af_heart", speed = 1.0, dialogueVoice = null } =
+    await chrome.storage.local.get(["voice", "speed", "dialogueVoice"]);
   activeTabId = tab?.id ?? null;
+  isPaused = false;
   await send("speak", { text: info.selectionText, voice, speed, dialogueVoice });
-});
-
-let isPaused = false;
-chrome.commands.onCommand.addListener(async (cmd) => {
-  if (cmd === "read-selection") await readActiveTabSelection();
-  if (cmd === "stop-reading") { isPaused = false; await send("stop"); }
-  if (cmd === "toggle-pause") {
-    await send(isPaused ? "resume" : "pause");
-    isPaused = !isPaused;
-  }
 });
 
 function setBadge(text, color = "#2563eb") {
@@ -101,57 +67,76 @@ function setBadge(text, color = "#2563eb") {
   chrome.action.setBadgeText({ text });
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg?.target === "background") {
-    if (msg.type === "read-selection") { isPaused = false; readActiveTabSelection(); }
-    if (msg.type === "read" && msg.text) {
+async function speakFromMessage(text, senderTabId) {
+  const { voice = "af_heart", speed = 1.0, dialogueVoice = null } =
+    await chrome.storage.local.get(["voice", "speed", "dialogueVoice"]);
+  if (senderTabId != null) activeTabId = senderTabId;
+  isPaused = false;
+  await send("speak", { text, voice, speed, dialogueVoice });
+}
+
+chrome.runtime.onMessage.addListener((msg, sender) => {
+  if (msg?.target !== "background") return;
+  switch (msg.type) {
+    case "read":
+      if (msg.text) speakFromMessage(msg.text, sender.tab?.id ?? null);
+      break;
+    case "stop":
       isPaused = false;
-      activeTabId = _sender.tab?.id ?? null;
-      chrome.storage.local.get(["voice", "speed", "dialogueVoice"]).then(({ voice = "af_heart", speed = 1.0, dialogueVoice = null }) => {
-        send("speak", { text: msg.text, voice, speed, dialogueVoice });
-      });
-    }
-    if (msg.type === "toggle-pause") { send(isPaused ? "resume" : "pause"); isPaused = !isPaused; }
-    if (msg.type === "log") console.log("[offscreen]", msg.msg);
-    if (msg.type === "ready") {
+      send("stop");
+      break;
+    case "skip":
+      send("skip", msg.payload);
+      break;
+    case "toggle-pause":
+      send(isPaused ? "resume" : "pause");
+      // Don't optimistically flip isPaused; rely on the paused/resumed broadcast.
+      break;
+    case "log":
+      console.log("[offscreen]", msg.msg);
+      break;
+    case "ready":
       if (prewarmPending) {
         prewarmPending = false;
         chrome.runtime.sendMessage({ target: "offscreen", type: "prewarm" }).catch(() => {});
       }
-    }
-    if (msg.type === "status") {
+      break;
+    case "status": {
       const s = msg.status;
       if (s === "loading") setBadge("DL", "#f59e0b");
       else if (s === "playing") setBadge("▶", "#16a34a");
       else if (s === "error") setBadge("ERR", "#dc2626");
       else setBadge("");
+      break;
     }
-    if (msg.type === "broadcast" && msg.evt) forwardToTabs(msg.evt.type, msg.evt.payload);
-    if (msg.type === "pip-opened" && _sender.tab?.id != null) pipTabs.add(_sender.tab.id);
-    if (msg.type === "pip-closed" && _sender.tab?.id != null) pipTabs.delete(_sender.tab.id);
+    case "broadcast":
+      if (msg.evt) forwardToTabs(msg.evt.type, msg.evt.payload);
+      break;
+    case "pip-opened":
+      if (sender.tab?.id != null) pipTabs.add(sender.tab.id);
+      break;
+    case "pip-closed":
+      if (sender.tab?.id != null) pipTabs.delete(sender.tab.id);
+      break;
   }
-  // sendResponse not needed
 });
-
-// De-dupe: same broadcast may arrive via BroadcastChannel (when SW is awake)
-// AND via offscreen's chrome.runtime.sendMessage (which always wakes SW).
-const recent = new Map();
-const pipTabs = new Set(); // tabs with an active video PiP
 
 function forwardToTabs(type, payload) {
   const key = `${type}:${payload?.index ?? "-"}`;
   const now = Date.now();
-  if (recent.size > 64) for (const [k, t] of recent) if (now - t > 1000) recent.delete(k);
+  // Always purge stale entries; keeps Map bounded.
+  for (const [k, t] of recent) if (now - t > 1500) recent.delete(k);
   if (recent.has(key) && now - recent.get(key) < 250) return;
   recent.set(key, now);
 
+  // State sync (no side-effects beyond background's own tracking)
   if (type === "paused") isPaused = true;
-  if (type === "resumed") isPaused = false;
-  if (type === "done" || type === "stopped") { isPaused = false; pipTabs.clear(); }
+  else if (type === "resumed") isPaused = false;
+  else if (type === "done" || type === "stopped") isPaused = false;
+  // Note: we do NOT clear pipTabs here — PiP windows persist across read sessions.
 
   if (!["chunk", "start", "done", "stopped", "paused", "resumed"].includes(type)) return;
 
-  // Only send to the active reading tab and any tabs that opened the PiP video.
   const targets = new Set();
   if (activeTabId != null) targets.add(activeTabId);
   for (const id of pipTabs) targets.add(id);
@@ -164,12 +149,5 @@ function forwardToTabs(type, payload) {
 const bc = new BroadcastChannel("kokoro");
 bc.onmessage = (ev) => {
   const { type, payload } = ev.data || {};
-  if (!type) return;
-  if (type === "command" && payload?.action) {
-    if (payload.action === "pause") { isPaused = true; send("pause"); }
-    if (payload.action === "resume") { isPaused = false; send("resume"); }
-    if (payload.action === "stop") { isPaused = false; send("stop"); }
-    return;
-  }
-  forwardToTabs(type, payload);
+  if (type) forwardToTabs(type, payload);
 };
