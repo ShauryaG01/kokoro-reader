@@ -16,7 +16,7 @@ const speedVal = document.getElementById("speed-val");
 function renderSpeed(v) {
   speedVal.textContent = `${Number(v).toFixed(2)}×`;
   // Update slider progress fill
-  const pct = ((Number(v) - 0.7) / (1.3 - 0.7)) * 100;
+  const pct = ((Number(v) - 0.5) / (3 - 0.5)) * 100;
   speedInput.style.setProperty("--p", `${pct}%`);
 }
 
