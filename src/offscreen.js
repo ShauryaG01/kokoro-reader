@@ -232,6 +232,21 @@ async function startSession({ text, voice, speed = 1.0, dialogueVoice = null }) 
   const chunks = chunkText(raw, { narratorVoice: voice, dialogueVoice });
   if (!chunks.length) { _status("idle"); _broadcast("done", {}); return; }
 
+  // Annotate each chunk with prefix/suffix from the raw source so the content
+  // script can disambiguate duplicate sentences (TextQuoteSelector style).
+  let cursor = 0;
+  for (const c of chunks) {
+    const i = raw.indexOf(c.text, cursor);
+    if (i >= 0) {
+      c.prefix = raw.slice(Math.max(0, i - 40), i);
+      c.suffix = raw.slice(i + c.text.length, i + c.text.length + 40);
+      cursor = i + c.text.length;
+    } else {
+      c.prefix = "";
+      c.suffix = "";
+    }
+  }
+
   const gen = ++sessionGen;
   setSession({ chunks, speed, idx: 0, gen });
   _status("playing");
@@ -243,7 +258,7 @@ async function playLoop(myGen) {
   const tts = ttsInstance;
   while (session && session.gen === myGen && session.idx < session.chunks.length) {
     const i = session.idx;
-    const { text: displayText, voice } = session.chunks[i];
+    const { text: displayText, voice, prefix = "", suffix = "" } = session.chunks[i];
     const ttsText = cleanText(displayText);
     let audio;
     try {
@@ -256,8 +271,8 @@ async function playLoop(myGen) {
     if (!session || session.gen !== myGen || session.idx !== i) continue;
     try { await getCtx().resume(); } catch {}
     const durationMs = Math.round((audio.audio.length / audio.sampling_rate) * 1000);
-    // Broadcast the raw text so the content script can match it in the DOM.
-    _broadcast("chunk", { text: displayText, index: i, total: session.chunks.length, durationMs, voice });
+    // Broadcast the raw text plus surrounding context for disambiguation.
+    _broadcast("chunk", { text: displayText, prefix, suffix, index: i, total: session.chunks.length, durationMs, voice });
     await playFloat32(audio.audio, audio.sampling_rate);
     if (!session || session.gen !== myGen) return;
     if (session.idx === i) session.idx++;

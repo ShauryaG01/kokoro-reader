@@ -155,10 +155,13 @@ function normalizeForMatch(s) {
     .trim();
 }
 
-function findRangeForText(needle, root = document.body) {
-  if (!needle || !root) return null;
-  const target = normalizeForMatch(needle);
-  if (!target) return null;
+// Cache the normalized DOM map per session so we don't rebuild it for every chunk.
+// Invalidated when the root changes or a MutationObserver fires.
+let docCache = null;
+let docCacheRoot = null;
+let docCacheMutObs = null;
+
+function buildDocCache(root) {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode(n) {
       if (!n.nodeValue || !n.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
@@ -169,55 +172,129 @@ function findRangeForText(needle, root = document.body) {
       return NodeFilter.FILTER_ACCEPT;
     },
   });
-  // Build TWO parallel strings:
-  //  - `concat`: the normalized-for-matching text (lowercased, dashes→comma, etc)
-  //  - `rawConcat`: collapsed but un-normalized text (used by locateOffset to
-  //    map back to the underlying text nodes).
-  // Both have the same character count, so an index in `concat` maps 1:1 to
-  // an index in `rawConcat`, which `locateOffset` already understands.
   const nodes = [];
   let concat = "";
   let n;
   while ((n = walker.nextNode())) {
     nodes.push({ node: n, start: concat.length, raw: n.nodeValue });
-    // Build a normalized version of this node's text the same way the search
-    // target is normalized, but PRESERVING character count by replacing in-place.
     let v = n.nodeValue.replace(/\s+/g, " ");
-    // 1-for-1 replacements
     v = v.replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/[—–]/g, ",").replace(/…/g, ".");
     v = v.replace(/[•·●◦▪►▸→⇒]/g, " ");
     v = v.toLowerCase();
     concat += v;
   }
-  // Same-length normalization of target so its indices map back cleanly.
-  // (Trim outer whitespace via length math.)
-  const idx = concat.indexOf(target);
-  if (idx >= 0) {
+  return { nodes, concat };
+}
+
+function ensureDocCache(root) {
+  if (docCache && docCacheRoot === root) return docCache;
+  docCache = buildDocCache(root);
+  docCacheRoot = root;
+  // Invalidate on DOM changes inside the tracked root
+  try { docCacheMutObs?.disconnect(); } catch {}
+  docCacheMutObs = new MutationObserver(() => { docCache = null; });
+  docCacheMutObs.observe(root, { childList: true, subtree: true, characterData: true });
+  return docCache;
+}
+
+// Score how well a candidate position in the doc matches the chunk's
+// prefix/suffix anchors (W3C TextQuoteSelector style).
+function anchorScore(concat, idx, len, normPrefix, normSuffix) {
+  let s = 0;
+  if (normPrefix) {
+    const want = normPrefix.slice(-24);
+    const have = concat.slice(Math.max(0, idx - want.length), idx);
+    s += commonTailLen(have, want);
+  }
+  if (normSuffix) {
+    const want = normSuffix.slice(0, 24);
+    const have = concat.slice(idx + len, idx + len + want.length);
+    s += commonHeadLen(have, want);
+  }
+  return s;
+}
+function commonTailLen(a, b) {
+  let n = 0;
+  for (let i = 1; i <= Math.min(a.length, b.length); i++) {
+    if (a[a.length - i] === b[b.length - i]) n++; else break;
+  }
+  return n;
+}
+function commonHeadLen(a, b) {
+  let n = 0;
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    if (a[i] === b[i]) n++; else break;
+  }
+  return n;
+}
+
+function findRangeForText(needle, root = document.body, opts = {}) {
+  if (!needle || !root) return null;
+  const target = normalizeForMatch(needle);
+  if (!target) return null;
+  const { prefix = "", suffix = "" } = opts;
+  const normPrefix = prefix ? normalizeForMatch(prefix) : "";
+  const normSuffix = suffix ? normalizeForMatch(suffix) : "";
+
+  const { nodes, concat } = ensureDocCache(root);
+
+  // Find ALL occurrences, then pick the one whose prefix/suffix best matches.
+  const positions = [];
+  let from = 0;
+  while (positions.length < 32) {
+    const j = concat.indexOf(target, from);
+    if (j < 0) break;
+    positions.push(j);
+    from = j + Math.max(1, target.length);
+  }
+  let chosen = -1;
+  if (positions.length === 1) {
+    chosen = positions[0];
+  } else if (positions.length > 1) {
+    let best = -1, bestScore = -1;
+    for (const p of positions) {
+      const sc = anchorScore(concat, p, target.length, normPrefix, normSuffix);
+      if (sc > bestScore) { bestScore = sc; best = p; }
+    }
+    chosen = best;
+  }
+  if (chosen >= 0) {
     try {
-      const s = locateOffset(nodes, idx);
-      const e = locateOffset(nodes, idx + target.length);
+      const s = locateOffset(nodes, chosen);
+      const e = locateOffset(nodes, chosen + target.length);
       const r = document.createRange();
       r.setStart(s.node, s.offset);
       r.setEnd(e.node, e.offset);
-      return { range: r, nodes, textStart: idx, textEnd: idx + target.length };
+      return { range: r, nodes, textStart: chosen, textEnd: chosen + target.length };
     } catch { return null; }
   }
-  // Fallback: try matching against a longest prefix (handles cases where the
-  // chunk's tail is normalized differently than DOM, e.g. dropped citations).
+  // Fallback: prefix-only matching (chunk tail mangled or out-of-DOM).
   for (const len of [target.length - 8, Math.floor(target.length * 0.8), 40]) {
     if (len < 24) break;
     const slice = target.slice(0, len);
-    const j = concat.indexOf(slice);
-    if (j >= 0) {
-      try {
-        const s = locateOffset(nodes, j);
-        const e = locateOffset(nodes, j + slice.length);
-        const r = document.createRange();
-        r.setStart(s.node, s.offset);
-        r.setEnd(e.node, e.offset);
-        return { range: r, nodes, textStart: j, textEnd: j + slice.length };
-      } catch {}
+    // Pick the occurrence whose left context matches prefix best.
+    const candidates = [];
+    let from2 = 0;
+    while (candidates.length < 16) {
+      const j = concat.indexOf(slice, from2);
+      if (j < 0) break;
+      candidates.push(j);
+      from2 = j + Math.max(1, slice.length);
     }
+    if (!candidates.length) continue;
+    let best = candidates[0], bestScore = -1;
+    for (const p of candidates) {
+      const sc = anchorScore(concat, p, slice.length, normPrefix, normSuffix);
+      if (sc > bestScore) { bestScore = sc; best = p; }
+    }
+    try {
+      const s = locateOffset(nodes, best);
+      const e = locateOffset(nodes, best + slice.length);
+      const r = document.createRange();
+      r.setStart(s.node, s.offset);
+      r.setEnd(e.node, e.offset);
+      return { range: r, nodes, textStart: best, textEnd: best + slice.length };
+    } catch {}
   }
   return null;
 }
@@ -263,21 +340,87 @@ function startKaraoke(found, words, durationMs) {
   karaokeRaf = requestAnimationFrame(tick);
 }
 
-function highlightSentence(text, durationMs = 0) {
+// ---------- Smart scroll-into-view ----------
+let userScrollUntil = 0;
+let programmaticScrollUntil = 0;
+let lastActiveParagraph = null;
+
+function blockAncestor(node) {
+  let el = node?.nodeType === 1 ? node : node?.parentElement;
+  while (el && el !== document.body) {
+    const tag = el.tagName;
+    if (tag === "P" || tag === "LI" || tag === "BLOCKQUOTE" || tag === "H1" ||
+        tag === "H2" || tag === "H3" || tag === "H4" || tag === "DIV") {
+      return el;
+    }
+    el = el.parentElement;
+  }
+  return el;
+}
+
+function maybeScrollTo(range) {
+  if (!range) return;
+  const now = performance.now();
+  // Suppress auto-scroll for ~1.6s after any user interaction.
+  if (now < userScrollUntil) return;
+
+  let rect;
+  try { rect = range.getBoundingClientRect(); } catch { return; }
+  if (!rect.width && !rect.height) return;
+
+  const vh = window.innerHeight;
+  const topDead = vh * 0.20;
+  const botDead = vh * 0.80;
+  const inDeadZone = rect.top >= topDead && rect.bottom <= botDead;
+
+  // Auto-scroll only when sentence is outside the middle band AND the
+  // active paragraph has changed (avoids per-sentence jumps).
+  const para = blockAncestor(range.startContainer);
+  const paragraphChanged = para !== lastActiveParagraph;
+  lastActiveParagraph = para;
+  if (inDeadZone && !paragraphChanged) return;
+  if (inDeadZone) return;
+
+  // Distance check: jumps > 1.5 viewports use instant to avoid long animations
+  const targetCenter = rect.top + rect.height / 2;
+  const dist = Math.abs(targetCenter - vh / 2);
+  const behavior = dist > vh * 1.5 ? "instant" : "smooth";
+
+  // Anchor to top-third for a more readable position.
+  const offsetFromTop = vh * 0.30;
+  const y = window.scrollY + rect.top - offsetFromTop;
+
+  programmaticScrollUntil = now + 400;
+  window.scrollTo({ top: y, behavior });
+}
+
+// Detect manual scrolling so we can freeze auto-scroll
+function noteUserScroll() {
+  userScrollUntil = performance.now() + 1600;
+}
+window.addEventListener("wheel", noteUserScroll, { passive: true });
+window.addEventListener("touchmove", noteUserScroll, { passive: true });
+window.addEventListener("keydown", (e) => {
+  // Treat scroll-affecting keys as user intent
+  if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Space", "Home", "End"].includes(e.code)) {
+    noteUserScroll();
+  }
+});
+window.addEventListener("scroll", () => {
+  // If a scroll event arrives outside our programmatic window, treat as user.
+  if (performance.now() > programmaticScrollUntil) noteUserScroll();
+}, { passive: true });
+
+function highlightSentence(text, durationMs = 0, prefix = "", suffix = "") {
   initHighlight();
   if (!sentenceHighlight) return;
   sentenceHighlight.clear();
   wordHighlight?.clear();
   if (karaokeRaf) { cancelAnimationFrame(karaokeRaf); karaokeRaf = null; }
-  const found = findRangeForText(text, lastReadRoot || document.body);
+  const found = findRangeForText(text, lastReadRoot || document.body, { prefix, suffix });
   if (!found) return;
   sentenceHighlight.add(found.range);
-  try {
-    const rect = found.range.getBoundingClientRect();
-    if (rect.top < 80 || rect.bottom > window.innerHeight - 120) {
-      found.range.startContainer.parentElement?.scrollIntoView({ behavior: "smooth", block: "center" });
-    }
-  } catch {}
+  maybeScrollTo(found.range);
   const words = text.split(/\s+/).filter(Boolean);
   if (durationMs > 0 && words.length > 1) startKaraoke(found, words, durationMs);
 }
@@ -536,15 +679,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg?.target !== "any") return;
   if (msg.type === "chunk") {
-    const { text, index, total, durationMs } = msg.payload;
+    const { text, index, total, durationMs, prefix, suffix } = msg.payload;
     currentText = text; currentIndex = index; currentTotal = total; isPipPaused = false;
     drawFrame();
     setWidgetMeta(`${index + 1} / ${total}`);
     setWidgetText(text);
     setWidgetPaused(false);
     showWidget();
-    // durationMs < 0 means fallback voice (timing unknown) — skip karaoke.
-  highlightSentence(text, durationMs > 0 ? durationMs : 0);
+    highlightSentence(text, durationMs > 0 ? durationMs : 0, prefix, suffix);
   } else if (msg.type === "start") {
     currentTotal = msg.payload.totalChunks; currentIndex = 0; isPipPaused = false;
     drawFrame();
@@ -554,7 +696,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   else if (msg.type === "resumed") { isPipPaused = false; setWidgetPaused(false); drawFrame(); }
   else if (msg.type === "done") {
     currentText = "Done"; currentTotal = 0; isPipPaused = false;
-    drawFrame(); hideWidget(); clearAllHighlights();
+    drawFrame();
+    if (!continuousMode) { hideWidget(); clearAllHighlights(); lastActiveParagraph = null; }
     if (continuousMode) {
       const next = nextParagraphAfter(lastReadText, lastReadRoot);
       if (next) {
@@ -568,6 +711,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   } else if (msg.type === "stopped") {
     currentText = "Stopped"; currentTotal = 0; isPipPaused = false;
     drawFrame(); hideWidget(); clearAllHighlights();
+    lastActiveParagraph = null;
     continuousMode = false;
   }
 });
