@@ -69,21 +69,33 @@ function cleanText(raw) {
     .replace(/\bwww\.\S+/gi, " ")
     .replace(/\b[\w.+-]+@[\w.-]+\.\w+/g, " ")
     .replace(/[*_`]{1,3}([^*_`\n]+)[*_`]{1,3}/g, "$1")
-    // numeric footnotes like [1], [12], [124] — strip silently
     .replace(/\[\d{1,3}\]/g, " ")
-    // common bracketed editorial notes — strip
     .replace(/\[(?:citation needed|sic|edit|note|ref)\]/gi, " ")
+    // Normalize smart quotes → straight; we'll strip doubles below.
     .replace(/[‘’]/g, "'")
     .replace(/[“”]/g, '"')
+    // STRIP double quotes entirely — Kokoro (and most neural TTS) inserts
+    // unnaturally long pauses around them. Keep apostrophes (contractions,
+    // possessives). The displayText sent to the content script still has them.
+    .replace(/"/g, "")
+    // Em/en dashes → comma pause
     .replace(/\s*[—–]\s*/g, ", ")
     .replace(/…/g, ". ")
     .replace(/[•·●◦▪►▸→⇒]/g, " ")
+    // Collapse repeated punctuation that triggers breath artifacts.
+    .replace(/!{2,}/g, "!")
+    .replace(/\?{2,}/g, "?")
+    .replace(/\.{3,}/g, ".")
+    .replace(/,{2,}/g, ",")
+    // Semicolons act as commas to Kokoro but produce odd inhale — flatten.
+    .replace(/;\s*/g, ", ")
+    // Parentheses → comma-bounded prosody (drop the brackets)
+    .replace(/\s*\(\s*/g, ", ").replace(/\s*\)\s*/g, ", ")
     .replace(/[ \t]+/g, " ")
-    // Treat blank-line breaks as paragraph endings only when not already
-    // terminated by punctuation, avoiding spurious periods inside poetry/lists.
     .replace(/([^.!?:;])\n{2,}/g, "$1. ")
     .replace(/\n+/g, " ")
-    .replace(/\s+\./g, ".")
+    .replace(/\s+([.,!?])/g, "$1")
+    .replace(/\s+/g, " ")
     .trim();
 }
 
@@ -146,35 +158,44 @@ function splitByRole(text) {
 
 function chunkText(text, opts = {}) {
   const { narratorVoice, dialogueVoice } = opts;
-  const MAX = 320;
+  const MAX = 380;
   const sentences = text.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+
+  // Decide a voice per sentence. Industry practice (Audible, ElevenLabs Reader,
+  // Speechify) is single-voice with modulation; mid-sentence voice swapping
+  // sounds amateur. So we only switch voices when the WHOLE sentence is a
+  // quoted dialogue line, never inside a sentence.
+  const isFullyQuoted = (s) => /^["“][^"“”]+["”]$/.test(s.trim());
+
+  const sentenceWithVoice = sentences.map((s) => {
+    if (dialogueVoice && dialogueVoice !== narratorVoice && isFullyQuoted(s)) {
+      return { text: s, voice: dialogueVoice };
+    }
+    return { text: s, voice: narratorVoice };
+  });
+
+  // Merge consecutive same-voice sentences into chunks up to MAX chars.
+  // Splitting one prosodic phrase into multiple chunks resets the model's
+  // intonation contour (each chunk starts with utterance-initial pitch),
+  // which is the main cause of audible pauses between sentences.
   const out = [];
-
-  const pushSegment = (segText, roleVoice) => {
-    if (segText.length <= MAX) { out.push({ text: segText, voice: roleVoice }); return; }
-    const parts = segText.split(/(?<=[,;:])\s+/);
-    let buf = "";
-    for (const p of parts) {
-      if ((buf + " " + p).trim().length > MAX && buf) { out.push({ text: buf.trim(), voice: roleVoice }); buf = p; }
-      else { buf = buf ? buf + " " + p : p; }
+  for (const item of sentenceWithVoice) {
+    const last = out[out.length - 1];
+    if (last && last.voice === item.voice && (last.text.length + 1 + item.text.length) <= MAX) {
+      last.text += " " + item.text;
+    } else if (item.text.length <= MAX) {
+      out.push({ text: item.text, voice: item.voice });
+    } else {
+      // Sentence too long alone — split on commas/semicolons/colons.
+      const parts = item.text.split(/(?<=[,;:])\s+/);
+      let buf = "";
+      for (const p of parts) {
+        if ((buf + " " + p).trim().length > MAX && buf) { out.push({ text: buf.trim(), voice: item.voice }); buf = p; }
+        else { buf = buf ? buf + " " + p : p; }
+      }
+      if (buf.trim()) out.push({ text: buf.trim(), voice: item.voice });
     }
-    if (buf.trim()) out.push({ text: buf.trim(), voice: roleVoice });
-  };
-
-  // If a dialogueVoice is configured, run dialogue detection over the WHOLE text
-  // (not per-sentence) so multi-paragraph dialogue and em-dash style work right.
-  if (dialogueVoice && dialogueVoice !== narratorVoice) {
-    const roles = splitByRole(text);
-    for (const r of roles) {
-      const voice = r.role === "dialogue" ? dialogueVoice : narratorVoice;
-      // Re-split each role segment into sentences for chunked playback.
-      const segSentences = r.text.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
-      for (const s of segSentences) pushSegment(s, voice);
-    }
-    return out;
   }
-
-  for (const s of sentences) pushSegment(s, narratorVoice);
   return out;
 }
 

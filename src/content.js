@@ -405,16 +405,17 @@ window.addEventListener("scroll", () => {
 
 function highlightSentence(text, durationMs = 0, prefix = "", suffix = "") {
   initHighlight();
-  if (!sentenceHighlight) return;
+  if (!sentenceHighlight) return false;
   sentenceHighlight.clear();
   wordHighlight?.clear();
   if (karaokeRaf) { cancelAnimationFrame(karaokeRaf); karaokeRaf = null; }
   const found = findRangeForText(text, lastReadRoot || document.body, { prefix, suffix });
-  if (!found) return;
+  if (!found) return false;
   sentenceHighlight.add(found.range);
   maybeScrollTo(found.range);
   const words = text.split(/\s+/).filter(Boolean);
   if (durationMs > 0 && words.length > 1) startKaraoke(found, words, durationMs);
+  return true;
 }
 
 // ---------- Video PiP ----------
@@ -672,13 +673,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.target !== "any") return;
   if (msg.type === "chunk") {
     const { text, index, total, durationMs, prefix, suffix } = msg.payload;
+    console.log(`[kokoro] chunk ${index + 1}/${total}: "${text.slice(0, 60)}…"`);
     currentText = text; currentIndex = index; currentTotal = total; isPipPaused = false;
     drawFrame();
     setWidgetMeta(`${index + 1} / ${total}`);
     setWidgetText(text);
     setWidgetPaused(false);
     showWidget();
-    highlightSentence(text, durationMs > 0 ? durationMs : 0, prefix, suffix);
+    const found = highlightSentence(text, durationMs > 0 ? durationMs : 0, prefix, suffix);
+    if (!found) console.warn("[kokoro] no DOM match for chunk", index + 1);
   } else if (msg.type === "start") {
     currentTotal = msg.payload.totalChunks; currentIndex = 0; isPipPaused = false;
     drawFrame();
