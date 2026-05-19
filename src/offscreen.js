@@ -202,8 +202,11 @@ function setSession(s) { session = s; }
 
 async function startSession({ text, voice, speed = 1.0, dialogueVoice = null }) {
   await stopSession();
-  const cleaned = cleanText(text);
-  if (!cleaned) { _status("idle"); _broadcast("done", {}); return; }
+  // Chunk on the RAW text so each chunk's displayText still matches the DOM
+  // (used by the content script for sentence highlighting). We only clean
+  // the text right before TTS generation.
+  const raw = text.trim();
+  if (!raw) { _status("idle"); _broadcast("done", {}); return; }
 
   // Wait briefly for model
   if (!ttsInstance) {
@@ -218,16 +221,15 @@ async function startSession({ text, voice, speed = 1.0, dialogueVoice = null }) 
     });
     if (!ready) {
       _relay("[kokoro] still loading — fallback");
-      // durationMs: -1 signals "unknown / don't karaoke" to the content script.
-      _broadcast("chunk", { text: cleaned, index: 0, total: 1, durationMs: -1 });
-      await fallbackSpeak(cleaned);
+      _broadcast("chunk", { text: raw, index: 0, total: 1, durationMs: -1 });
+      await fallbackSpeak(cleanText(raw));
       _broadcast("done", {});
       _status("idle");
       return;
     }
   }
 
-  const chunks = chunkText(cleaned, { narratorVoice: voice, dialogueVoice });
+  const chunks = chunkText(raw, { narratorVoice: voice, dialogueVoice });
   if (!chunks.length) { _status("idle"); _broadcast("done", {}); return; }
 
   const gen = ++sessionGen;
@@ -241,10 +243,11 @@ async function playLoop(myGen) {
   const tts = ttsInstance;
   while (session && session.gen === myGen && session.idx < session.chunks.length) {
     const i = session.idx;
-    const { text, voice } = session.chunks[i];
+    const { text: displayText, voice } = session.chunks[i];
+    const ttsText = cleanText(displayText);
     let audio;
     try {
-      audio = await tts.generate(text, { voice, speed: session.speed });
+      audio = await tts.generate(ttsText || displayText, { voice, speed: session.speed });
     } catch (e) {
       _relay("ERROR:", "generate failed:", String(e));
       if (session?.gen === myGen) session.idx++;
@@ -253,7 +256,8 @@ async function playLoop(myGen) {
     if (!session || session.gen !== myGen || session.idx !== i) continue;
     try { await getCtx().resume(); } catch {}
     const durationMs = Math.round((audio.audio.length / audio.sampling_rate) * 1000);
-    _broadcast("chunk", { text, index: i, total: session.chunks.length, durationMs, voice });
+    // Broadcast the raw text so the content script can match it in the DOM.
+    _broadcast("chunk", { text: displayText, index: i, total: session.chunks.length, durationMs, voice });
     await playFloat32(audio.audio, audio.sampling_rate);
     if (!session || session.gen !== myGen) return;
     if (session.idx === i) session.idx++;

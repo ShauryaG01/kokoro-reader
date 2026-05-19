@@ -138,9 +138,26 @@ function locateOffset(nodes, absIdx) {
   return { node: last.node, offset: last.raw.length };
 }
 
+// Normalize text for tolerant matching — must mirror offscreen's cleanText
+// well enough that the chunk we receive matches what's in the DOM regardless
+// of smart quotes, em-dashes, footnote markers, etc.
+function normalizeForMatch(s) {
+  return s
+    .replace(/[‘’]/g, "'")
+    .replace(/[“”]/g, '"')
+    .replace(/[—–]/g, ",")
+    .replace(/…/g, ".")
+    .replace(/[•·●◦▪►▸→⇒]/g, " ")
+    .replace(/\[\d{1,3}\]/g, " ")
+    .replace(/\[(?:citation needed|sic|edit|note|ref)\]/gi, " ")
+    .replace(/\s+/g, " ")
+    .toLowerCase()
+    .trim();
+}
+
 function findRangeForText(needle, root = document.body) {
   if (!needle || !root) return null;
-  const target = needle.replace(/\s+/g, " ").trim();
+  const target = normalizeForMatch(needle);
   if (!target) return null;
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode(n) {
@@ -152,23 +169,57 @@ function findRangeForText(needle, root = document.body) {
       return NodeFilter.FILTER_ACCEPT;
     },
   });
+  // Build TWO parallel strings:
+  //  - `concat`: the normalized-for-matching text (lowercased, dashes→comma, etc)
+  //  - `rawConcat`: collapsed but un-normalized text (used by locateOffset to
+  //    map back to the underlying text nodes).
+  // Both have the same character count, so an index in `concat` maps 1:1 to
+  // an index in `rawConcat`, which `locateOffset` already understands.
   const nodes = [];
   let concat = "";
   let n;
   while ((n = walker.nextNode())) {
     nodes.push({ node: n, start: concat.length, raw: n.nodeValue });
-    concat += n.nodeValue.replace(/\s+/g, " ");
+    // Build a normalized version of this node's text the same way the search
+    // target is normalized, but PRESERVING character count by replacing in-place.
+    let v = n.nodeValue.replace(/\s+/g, " ");
+    // 1-for-1 replacements
+    v = v.replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/[—–]/g, ",").replace(/…/g, ".");
+    v = v.replace(/[•·●◦▪►▸→⇒]/g, " ");
+    v = v.toLowerCase();
+    concat += v;
   }
+  // Same-length normalization of target so its indices map back cleanly.
+  // (Trim outer whitespace via length math.)
   const idx = concat.indexOf(target);
-  if (idx < 0) return null;
-  try {
-    const s = locateOffset(nodes, idx);
-    const e = locateOffset(nodes, idx + target.length);
-    const r = document.createRange();
-    r.setStart(s.node, s.offset);
-    r.setEnd(e.node, e.offset);
-    return { range: r, nodes, textStart: idx, textEnd: idx + target.length };
-  } catch { return null; }
+  if (idx >= 0) {
+    try {
+      const s = locateOffset(nodes, idx);
+      const e = locateOffset(nodes, idx + target.length);
+      const r = document.createRange();
+      r.setStart(s.node, s.offset);
+      r.setEnd(e.node, e.offset);
+      return { range: r, nodes, textStart: idx, textEnd: idx + target.length };
+    } catch { return null; }
+  }
+  // Fallback: try matching against a longest prefix (handles cases where the
+  // chunk's tail is normalized differently than DOM, e.g. dropped citations).
+  for (const len of [target.length - 8, Math.floor(target.length * 0.8), 40]) {
+    if (len < 24) break;
+    const slice = target.slice(0, len);
+    const j = concat.indexOf(slice);
+    if (j >= 0) {
+      try {
+        const s = locateOffset(nodes, j);
+        const e = locateOffset(nodes, j + slice.length);
+        const r = document.createRange();
+        r.setStart(s.node, s.offset);
+        r.setEnd(e.node, e.offset);
+        return { range: r, nodes, textStart: j, textEnd: j + slice.length };
+      } catch {}
+    }
+  }
+  return null;
 }
 
 // Pre-compute every word's Range up-front, then swap by index via rAF.
