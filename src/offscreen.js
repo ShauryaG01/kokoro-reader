@@ -202,18 +202,73 @@ function chunkText(text, opts = {}) {
 // ============================================================
 // Audio playback
 // ============================================================
-function playFloat32(samples, sampleRate) {
-  return new Promise((resolve) => {
-    const ctx = getCtx();
-    const buf = ctx.createBuffer(1, samples.length, sampleRate);
-    buf.copyToChannel(samples, 0);
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    src.connect(ctx.destination);
-    src.onended = () => { if (currentSource === src) currentSource = null; resolve(); };
-    currentSource = src;
-    src.start();
+// Schedule audio gapless: each chunk starts at an exact AudioContext clock
+// time, so back-to-back chunks join without any browser-scheduling jitter.
+// Returns { source, gain, startAt, endAt } and a `done` promise resolved on
+// natural end. Tracks the source in `scheduledSources` for stop/skip.
+const scheduledSources = new Set();
+let nextScheduledStart = 0;
+
+function resetSchedule() {
+  for (const s of scheduledSources) {
+    try { s.stop(); } catch {}
+  }
+  scheduledSources.clear();
+  nextScheduledStart = 0;
+}
+
+function scheduleAudio(samples, sampleRate) {
+  const ctx = getCtx();
+  const buf = ctx.createBuffer(1, samples.length, sampleRate);
+  buf.copyToChannel(samples, 0);
+
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  const g = ctx.createGain();
+  src.connect(g);
+  g.connect(ctx.destination);
+
+  const FADE = 0.003;        // 3 ms equal-power-ish crossfade
+  const STARTUP = 0.04;      // 40 ms safety latency on first schedule
+  const startAt = Math.max(
+    ctx.currentTime + 0.01,
+    nextScheduledStart || ctx.currentTime + STARTUP,
+  );
+  const endAt = startAt + buf.duration;
+
+  // Fade-in / fade-out — kills boundary clicks AND lets adjacent chunks overlap
+  // by FADE seconds for a smoother prosodic join.
+  g.gain.setValueAtTime(0, startAt);
+  g.gain.linearRampToValueAtTime(1, startAt + FADE);
+  g.gain.setValueAtTime(1, endAt - FADE);
+  g.gain.linearRampToValueAtTime(0, endAt);
+
+  src.start(startAt);
+  scheduledSources.add(src);
+  currentSource = src; // expose for "what's currently playing"
+
+  // Next chunk should overlap by FADE seconds for the crossfade.
+  nextScheduledStart = endAt - FADE;
+
+  const done = new Promise((resolve) => {
+    src.onended = () => {
+      scheduledSources.delete(src);
+      if (currentSource === src) currentSource = null;
+      resolve();
+    };
   });
+
+  return { startAt, endAt, done };
+}
+
+function audioStartFor(samples, sampleRate) {
+  // What clock time will this chunk start at, given the current schedule?
+  const ctx = getCtx();
+  const dur = samples.length / sampleRate;
+  return {
+    startAt: Math.max(ctx.currentTime + 0.01, nextScheduledStart || ctx.currentTime + 0.04),
+    durationSec: dur,
+  };
 }
 
 function pickFallbackVoice() {
@@ -311,10 +366,13 @@ async function startSession({ text, voice, speed = 1.0, dialogueVoice = null }) 
 
 async function playLoop(myGen) {
   const tts = ttsInstance;
+  resetSchedule();
+
   while (session && session.gen === myGen && session.idx < session.chunks.length) {
     const i = session.idx;
     const { text: displayText, voice, prefix = "", suffix = "" } = session.chunks[i];
     const ttsText = cleanText(displayText);
+
     let audio;
     try {
       audio = await tts.generate(ttsText || displayText, { voice, speed: session.speed });
@@ -325,12 +383,33 @@ async function playLoop(myGen) {
     }
     if (!session || session.gen !== myGen || session.idx !== i) continue;
     try { await getCtx().resume(); } catch {}
-    const durationMs = Math.round((audio.audio.length / audio.sampling_rate) * 1000);
-    // Broadcast the raw text plus surrounding context for disambiguation.
+
+    // Sample-accurate scheduling: this chunk's start time = previous chunk's
+    // end time minus a 3 ms crossfade, so consecutive chunks join gapless.
+    const { startAt, durationSec } = audioStartFor(audio.audio, audio.sampling_rate);
+    const durationMs = Math.round(durationSec * 1000);
+
+    // Broadcast NOW so the widget/highlight update as soon as audio is queued,
+    // not after we await onended at the very end of playback.
     _broadcast("chunk", { text: displayText, prefix, suffix, index: i, total: session.chunks.length, durationMs, voice });
-    await playFloat32(audio.audio, audio.sampling_rate);
+
+    // Schedule the audio and wait approximately the chunk duration (not the
+    // browser's onended which has ~16 ms jitter). We use a sleep slightly
+    // shorter than the duration so the next chunk's gen can overlap with the
+    // crossfade window of this one.
+    const sched = scheduleAudio(audio.audio, audio.sampling_rate);
+    const waitMs = Math.max(0, durationMs - 30);
+    await new Promise((r) => setTimeout(r, waitMs));
+
     if (!session || session.gen !== myGen) return;
     if (session.idx === i) session.idx++;
+    // Don't await sched.done — we want next chunk's gen to start immediately.
+  }
+  // After last chunk is queued, wait for its actual end before signalling done.
+  // Without this, "done" fires while audio is still playing.
+  while (scheduledSources.size > 0) {
+    await new Promise((r) => setTimeout(r, 50));
+    if (!session || session.gen !== myGen) return;
   }
   if (session && session.gen === myGen) {
     setSession(null);
@@ -345,7 +424,7 @@ async function stopSession() {
     setSession(null);
     _broadcast("stopped", {});
   }
-  if (currentSource) { try { currentSource.stop(); } catch {} currentSource = null; }
+  resetSchedule();
   try { speechSynthesis.cancel(); } catch {}
   _status("idle");
 }
@@ -355,14 +434,15 @@ function skip(delta) {
   const next = Math.max(0, Math.min(session.chunks.length - 1, session.idx + delta));
   if (next === session.idx) return;
   session.idx = next;
-  if (currentSource) { try { currentSource.stop(); } catch {} currentSource = null; }
+  // Tear down currently-scheduled audio so the new chunk plays immediately.
+  resetSchedule();
 }
 
 function jump(idx) {
   if (!session) return;
   const target = Math.max(0, Math.min(session.chunks.length - 1, idx));
   session.idx = target;
-  if (currentSource) { try { currentSource.stop(); } catch {} currentSource = null; }
+  resetSchedule();
 }
 
 async function pause() {
