@@ -261,14 +261,19 @@ function scheduleAudio(samples, sampleRate) {
   return { startAt, endAt, done };
 }
 
-function audioStartFor(samples, sampleRate) {
-  // What clock time will this chunk start at, given the current schedule?
-  const ctx = getCtx();
-  const dur = samples.length / sampleRate;
-  return {
-    startAt: Math.max(ctx.currentTime + 0.01, nextScheduledStart || ctx.currentTime + 0.04),
-    durationSec: dur,
-  };
+// A sleep that resolves early when skip/jump/stop kicks the loop.
+let loopWakeup = null;
+function wakeLoop() {
+  const w = loopWakeup;
+  loopWakeup = null;
+  if (w) w();
+}
+function cancellableSleep(ms) {
+  return new Promise((resolve) => {
+    let t;
+    loopWakeup = () => { clearTimeout(t); resolve(); };
+    t = setTimeout(() => { loopWakeup = null; resolve(); }, ms);
+  });
 }
 
 function pickFallbackVoice() {
@@ -384,33 +389,26 @@ async function playLoop(myGen) {
     if (!session || session.gen !== myGen || session.idx !== i) continue;
     try { await getCtx().resume(); } catch {}
 
-    // Sample-accurate scheduling: this chunk's start time = previous chunk's
-    // end time minus a 3 ms crossfade, so consecutive chunks join gapless.
-    const { startAt, durationSec } = audioStartFor(audio.audio, audio.sampling_rate);
-    const durationMs = Math.round(durationSec * 1000);
+    const durationMs = Math.round((audio.audio.length / audio.sampling_rate) * 1000);
 
     // Broadcast NOW so the widget/highlight update as soon as audio is queued,
-    // not after we await onended at the very end of playback.
+    // not after the chunk finishes playing.
     _broadcast("chunk", { text: displayText, prefix, suffix, index: i, total: session.chunks.length, durationMs, voice });
 
-    // Schedule the audio and wait approximately the chunk duration (not the
-    // browser's onended which has ~16 ms jitter). We use a sleep slightly
-    // shorter than the duration so the next chunk's gen can overlap with the
-    // crossfade window of this one.
-    const sched = scheduleAudio(audio.audio, audio.sampling_rate);
+    // Schedule the audio on the AudioContext clock, then sleep ~chunk duration.
+    // The sleep is cancellable so skip/stop don't get stuck waiting it out.
+    scheduleAudio(audio.audio, audio.sampling_rate);
     const waitMs = Math.max(0, durationMs - 30);
-    await new Promise((r) => setTimeout(r, waitMs));
+    await cancellableSleep(waitMs);
 
     if (!session || session.gen !== myGen) return;
     if (session.idx === i) session.idx++;
-    // Don't await sched.done — we want next chunk's gen to start immediately.
   }
   // After last chunk is queued, wait for its actual end before signalling done.
-  // Without this, "done" fires while audio is still playing.
-  while (scheduledSources.size > 0) {
-    await new Promise((r) => setTimeout(r, 50));
-    if (!session || session.gen !== myGen) return;
+  while (scheduledSources.size > 0 && session && session.gen === myGen) {
+    await cancellableSleep(50);
   }
+  if (!session || session.gen !== myGen) return;
   if (session && session.gen === myGen) {
     setSession(null);
     _broadcast("done", {});
@@ -425,6 +423,7 @@ async function stopSession() {
     _broadcast("stopped", {});
   }
   resetSchedule();
+  wakeLoop();
   try { speechSynthesis.cancel(); } catch {}
   _status("idle");
 }
@@ -434,8 +433,8 @@ function skip(delta) {
   const next = Math.max(0, Math.min(session.chunks.length - 1, session.idx + delta));
   if (next === session.idx) return;
   session.idx = next;
-  // Tear down currently-scheduled audio so the new chunk plays immediately.
   resetSchedule();
+  wakeLoop();
 }
 
 function jump(idx) {
@@ -443,6 +442,7 @@ function jump(idx) {
   const target = Math.max(0, Math.min(session.chunks.length - 1, idx));
   session.idx = target;
   resetSchedule();
+  wakeLoop();
 }
 
 async function pause() {
