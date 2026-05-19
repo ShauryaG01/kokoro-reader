@@ -87,30 +87,61 @@ function cleanText(raw) {
     .trim();
 }
 
-// Split a sentence into segments tagged as "narrator" or "dialogue" by detecting "quoted speech".
-// Returns [{ text, role }, ...] for the whole input. Adjacent same-role segments are merged.
+// Split prose into narrator/dialogue segments. Based on BookNLP's deterministic
+// quote-detection rules:
+//  - Only double quotes (curly or straight) are boundaries.
+//  - Single quotes are IGNORED (possessives + contractions outweigh inner speech).
+//  - Multi-paragraph dialogue: if a paragraph ends inside a quote, the next
+//    paragraph continues in dialogue voice.
+//  - Em-dash dialogue (— Hello, she said.) is handled per Spanish/French convention.
 function splitByRole(text) {
+  // Normalize curly double quotes → straight; leave single quotes alone.
+  const norm = text.replace(/[“”]/g, '"');
   const out = [];
-  let i = 0;
-  while (i < text.length) {
-    const q = text.indexOf('"', i);
-    if (q < 0) { out.push({ text: text.slice(i), role: "narrator" }); break; }
-    if (q > i) out.push({ text: text.slice(i, q), role: "narrator" });
-    const end = text.indexOf('"', q + 1);
-    if (end < 0) { out.push({ text: text.slice(q), role: "dialogue" }); break; }
-    out.push({ text: text.slice(q + 1, end), role: "dialogue" });
-    i = end + 1;
+  const push = (t, role) => {
+    if (!t) return;
+    const last = out[out.length - 1];
+    if (last && last.role === role) last.text += t;
+    else out.push({ text: t, role });
+  };
+
+  const paragraphs = norm.split(/(\n\s*\n)/);
+  let carryDialogue = false;
+
+  for (const para of paragraphs) {
+    if (/^\n\s*\n$/.test(para)) { push(para, "narrator"); continue; }
+
+    // Em-dash dialogue line (no double quotes present)
+    if (!para.includes('"')) {
+      const m = para.match(/^([—–])\s*(.+?)(\s+[—–]\s+.*)?$/);
+      if (m) {
+        push(m[2], "dialogue");
+        if (m[3]) push(m[3].replace(/^\s*[—–]\s*/, " "), "narrator");
+        continue;
+      }
+      push(para, "narrator");
+      continue;
+    }
+
+    let inDlg = carryDialogue;
+    let buf = "";
+    for (let i = 0; i < para.length; i++) {
+      const ch = para[i];
+      if (ch === '"') {
+        push(buf, inDlg ? "dialogue" : "narrator");
+        buf = "";
+        inDlg = !inDlg;
+      } else {
+        buf += ch;
+      }
+    }
+    push(buf, inDlg ? "dialogue" : "narrator");
+    carryDialogue = inDlg;
   }
-  // merge adjacent same-role and trim
-  const merged = [];
-  for (const s of out) {
-    const t = s.text.replace(/^\s+|\s+$/g, "");
-    if (!t) continue;
-    const last = merged[merged.length - 1];
-    if (last && last.role === s.role) last.text += " " + t;
-    else merged.push({ text: t, role: s.role });
-  }
-  return merged;
+
+  return out
+    .map((s) => ({ text: s.text.replace(/^\s+|\s+$/g, ""), role: s.role }))
+    .filter((s) => s.text.length > 0);
 }
 
 function chunkText(text, opts = {}) {
@@ -130,17 +161,20 @@ function chunkText(text, opts = {}) {
     if (buf.trim()) out.push({ text: buf.trim(), voice: roleVoice });
   };
 
-  for (const s of sentences) {
-    if (dialogueVoice && dialogueVoice !== narratorVoice && s.includes('"')) {
-      const roles = splitByRole(s);
-      for (const r of roles) {
-        const v = r.role === "dialogue" ? dialogueVoice : narratorVoice;
-        pushSegment(r.text, v);
-      }
-    } else {
-      pushSegment(s, narratorVoice);
+  // If a dialogueVoice is configured, run dialogue detection over the WHOLE text
+  // (not per-sentence) so multi-paragraph dialogue and em-dash style work right.
+  if (dialogueVoice && dialogueVoice !== narratorVoice) {
+    const roles = splitByRole(text);
+    for (const r of roles) {
+      const voice = r.role === "dialogue" ? dialogueVoice : narratorVoice;
+      // Re-split each role segment into sentences for chunked playback.
+      const segSentences = r.text.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+      for (const s of segSentences) pushSegment(s, voice);
     }
+    return out;
   }
+
+  for (const s of sentences) pushSegment(s, narratorVoice);
   return out;
 }
 

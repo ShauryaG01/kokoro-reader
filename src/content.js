@@ -158,13 +158,11 @@ function normalizeForMatch(s) {
     .trim();
 }
 
-// Cache the normalized DOM map per session so we don't rebuild it for every chunk.
-// Invalidated when the root changes or a MutationObserver fires.
-let docCache = null;
-let docCacheRoot = null;
-let docCacheMutObs = null;
-
-function buildDocCache(root) {
+// Build a fresh text index every time we need to highlight a sentence.
+// Cost is microseconds for typical articles; caching across sentences caused
+// stale node refs when pages re-rendered between sentences (common on React/Vue
+// sites that swap text nodes on hover/focus).
+function buildDocIndex(root) {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode(n) {
       if (!n.nodeValue || !n.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
@@ -187,17 +185,6 @@ function buildDocCache(root) {
     concat += v;
   }
   return { nodes, concat };
-}
-
-function ensureDocCache(root) {
-  if (docCache && docCacheRoot === root) return docCache;
-  docCache = buildDocCache(root);
-  docCacheRoot = root;
-  // Invalidate on DOM changes inside the tracked root
-  try { docCacheMutObs?.disconnect(); } catch {}
-  docCacheMutObs = new MutationObserver(() => { docCache = null; });
-  docCacheMutObs.observe(root, { childList: true, subtree: true, characterData: true });
-  return docCache;
 }
 
 // Score how well a candidate position in the doc matches the chunk's
@@ -239,7 +226,9 @@ function findRangeForText(needle, root = document.body, opts = {}) {
   const normPrefix = prefix ? normalizeForMatch(prefix) : "";
   const normSuffix = suffix ? normalizeForMatch(suffix) : "";
 
-  const { nodes, concat } = ensureDocCache(root);
+  // Always rebuild — node references can silently become stale on pages that
+  // re-render text between sentences.
+  const { nodes, concat } = buildDocIndex(root);
 
   // Find ALL occurrences, then pick the one whose prefix/suffix best matches.
   const positions = [];
@@ -710,9 +699,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     // Clear the browser's blue selection so it doesn't sit on top of our
     // yellow ::highlight overlay (especially after right-click read aloud).
     try { window.getSelection()?.removeAllRanges(); } catch {}
-    // Invalidate cached doc text — selection clearing doesn't change DOM
-    // but a fresh session may target a different root.
-    docCache = null; docCacheRoot = null;
   } else if (msg.type === "paused") { isPipPaused = true; setWidgetPaused(true); drawFrame(); }
   else if (msg.type === "resumed") { isPipPaused = false; setWidgetPaused(false); drawFrame(); }
   else if (msg.type === "done") {
