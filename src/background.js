@@ -41,6 +41,22 @@ async function prewarm() {
 chrome.runtime.onInstalled.addListener(prewarm);
 chrome.runtime.onStartup.addListener(prewarm);
 
+// Re-inject content script into existing tabs on startup/install
+async function reinjectContentScript() {
+  const tabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
+  for (const tab of tabs) {
+    if (!tab.id || tab.url?.startsWith("chrome://")) continue;
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        files: ["content.js"],
+      });
+    } catch {}
+  }
+}
+chrome.runtime.onInstalled.addListener(reinjectContentScript);
+chrome.runtime.onStartup.addListener(reinjectContentScript);
+
 // Context menu — recreate idempotently on install/update
 chrome.runtime.onInstalled.addListener(async () => {
   try { await chrome.contextMenus.removeAll(); } catch {}

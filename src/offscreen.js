@@ -156,10 +156,40 @@ function splitByRole(text) {
     .filter((s) => s.text.length > 0);
 }
 
+// Split text into sentences, protecting abbreviations so "Dr. Smith" isn't
+// two sentences. Uses a lightweight regex approach — good enough for most
+// English prose without dragging in a full NLP library.
+function splitSentences(text) {
+  const placeholders = [];
+  let idx = 0;
+  function protect(m) {
+    const key = `__P${idx++}__`;
+    placeholders.push({ key, val: m });
+    return key;
+  }
+  // Mask abbreviations, initials, decimals, times.
+  let masked = text
+    .replace(/\b(?:Dr|Mr|Mrs|Ms|Prof|Sr|Jr|St|Vs|Vol|Inc|Ltd|Corp|Co|LLC|PLC|LLP|Bros|pp|ed|vol|fig|tab|sec|ch|no|nos|c)\./gi, protect)
+    .replace(/\b(?:etc|eg|ie|viz|cf|nb|ps|op cit|loc cit|ibid)\./gi, protect)
+    .replace(/\b(?:e\.g|i\.e|a\.m|p\.m)\./gi, protect)
+    .replace(/\b(?:et al)\./gi, protect)
+    .replace(/\b(?:Rs|Re)\./gi, protect)
+    .replace(/(?:U\.S\.A\.|U\.K\.|U\.S\.S\.R\.|U\.N\.|N\.A\.T\.O\.|E\.U\.|U\.A\.E\.)/gi, protect)
+    .replace(/\b(?:[A-Z]\.){2,}/g, protect)           // A.K., H.M., U.P., N.W.F.P.
+    .replace(/\b(?:PhD|MD|JD|MBA|BA|MA|BS|MS|BSc|MSc|BE|ME|BEng|MEng)\b/gi, protect)
+    .replace(/\d+\.\d+/g, protect);                    // 3.14, 1947.5
+  const parts = masked.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+  return parts.map((s) => {
+    let out = s;
+    for (const p of placeholders) out = out.split(p.key).join(p.val);
+    return out;
+  });
+}
+
 function chunkText(text, opts = {}) {
   const { narratorVoice, dialogueVoice } = opts;
   const MAX = 380;
-  const sentences = text.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+  const sentences = splitSentences(text);
 
   // Decide a voice per sentence. Industry practice (Audible, ElevenLabs Reader,
   // Speechify) is single-voice with modulation; mid-sentence voice swapping
@@ -193,7 +223,24 @@ function chunkText(text, opts = {}) {
         if ((buf + " " + p).trim().length > MAX && buf) { out.push({ text: buf.trim(), voice: item.voice }); buf = p; }
         else { buf = buf ? buf + " " + p : p; }
       }
-      if (buf.trim()) out.push({ text: buf.trim(), voice: item.voice });
+      if (buf.trim()) {
+        if (buf.length <= MAX) {
+          out.push({ text: buf.trim(), voice: item.voice });
+        } else {
+          // Hard fallback: split on word boundaries
+          const words = buf.split(/\s+/);
+          let wbuf = "";
+          for (const w of words) {
+            if ((wbuf + " " + w).trim().length > MAX && wbuf) {
+              out.push({ text: wbuf.trim(), voice: item.voice });
+              wbuf = w;
+            } else {
+              wbuf = wbuf ? wbuf + " " + w : w;
+            }
+          }
+          if (wbuf.trim()) out.push({ text: wbuf.trim(), voice: item.voice });
+        }
+      }
     }
   }
   return out;
@@ -228,16 +275,16 @@ function scheduleAudio(samples, sampleRate) {
   src.connect(g);
   g.connect(ctx.destination);
 
-  const FADE = 0.003;        // 3 ms equal-power-ish crossfade
+  const FADE = 0.010;        // 10 ms linear crossfade — sum of complementary
   const STARTUP = 0.04;      // 40 ms safety latency on first schedule
-  const startAt = Math.max(
-    ctx.currentTime + 0.01,
-    nextScheduledStart || ctx.currentTime + STARTUP,
-  );
+  const now = ctx.currentTime;
+  // If nextScheduledStart has fallen behind (generation was slow), start fresh.
+  const startAt = Math.max(now + 0.01, (nextScheduledStart && nextScheduledStart > now) ? nextScheduledStart : now + STARTUP);
   const endAt = startAt + buf.duration;
 
-  // Fade-in / fade-out — kills boundary clicks AND lets adjacent chunks overlap
-  // by FADE seconds for a smoother prosodic join.
+  // Linear crossfade: chunk N fades out 1→0 while chunk N+1 fades in 0→1.
+  // The combined volume stays constant (no audible dip). Exponential ramps
+  // caused a ~34 dB dip at the midpoint because both curves hit near-zero.
   g.gain.setValueAtTime(0, startAt);
   g.gain.linearRampToValueAtTime(1, startAt + FADE);
   g.gain.setValueAtTime(1, endAt - FADE);
@@ -261,18 +308,52 @@ function scheduleAudio(samples, sampleRate) {
   return { startAt, endAt, done };
 }
 
-// A sleep that resolves early when skip/jump/stop kicks the loop.
-let loopWakeup = null;
-function wakeLoop() {
-  const w = loopWakeup;
-  loopWakeup = null;
-  if (w) w();
+// AbortController for the current playback iteration (generate + sleep).
+// Skip/stop/jump abort this controller so the loop moves to the new idx immediately.
+let iterCtrl = null;
+
+function abortIter() {
+  iterCtrl?.abort();
+  iterCtrl = null;
 }
-function cancellableSleep(ms) {
-  return new Promise((resolve) => {
-    let t;
-    loopWakeup = () => { clearTimeout(t); resolve(); };
-    t = setTimeout(() => { loopWakeup = null; resolve(); }, ms);
+
+// Keepalive: Chrome MV3 offscreen docs with AUDIO_PLAYBACK reason are killed
+// after 30s of no audio activity. Schedule inaudible silence every 20s.
+let keepaliveTimer = null;
+function startAudioKeepalive() {
+  if (keepaliveTimer) return;
+  keepaliveTimer = setInterval(() => {
+    if (!session) { stopAudioKeepalive(); return; }
+    const ctx = getCtx();
+    if (!ctx || ctx.state === "closed") return;
+    const sr = ctx.sampleRate;
+    const buf = ctx.createBuffer(1, Math.floor(sr * 0.05), sr); // 50ms silence
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    src.start(ctx.currentTime);
+  }, 20000);
+}
+function stopAudioKeepalive() {
+  if (keepaliveTimer) { clearInterval(keepaliveTimer); keepaliveTimer = null; }
+}
+
+function sleepWithSignal(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(new DOMException("Aborted", "AbortError")); return; }
+    const t = setTimeout(resolve, ms);
+    signal.addEventListener("abort", () => { clearTimeout(t); reject(new DOMException("Aborted", "AbortError")); }, { once: true });
+  });
+}
+
+function generateWithAbort(chunk, signal) {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+    if (signal.aborted) { onAbort(); return; }
+    signal.addEventListener("abort", onAbort, { once: true });
+    ttsInstance.generate(chunk.text, { voice: chunk.voice, speed: session.speed })
+      .then((audio) => { signal.removeEventListener("abort", onAbort); resolve(audio); })
+      .catch((err) => { signal.removeEventListener("abort", onAbort); reject(err); });
   });
 }
 
@@ -310,13 +391,13 @@ async function fallbackSpeak(text) {
 // ============================================================
 // Session state — supports skip/jump
 // ============================================================
-let session = null; // { chunks, speed, idx, generation }
-let sessionGen = 0;
+let session = null; // { chunks, speed, idx }
 
 function setSession(s) { session = s; }
 
 async function startSession({ text, voice, speed = 1.0, dialogueVoice = null }) {
   await stopSession();
+  startAudioKeepalive();
   // Chunk on the RAW text so each chunk's displayText still matches the DOM
   // (used by the content script for sentence highlighting). We only clean
   // the text right before TTS generation.
@@ -353,8 +434,8 @@ async function startSession({ text, voice, speed = 1.0, dialogueVoice = null }) 
   for (const c of chunks) {
     const i = raw.indexOf(c.text, cursor);
     if (i >= 0) {
-      c.prefix = raw.slice(Math.max(0, i - 40), i);
-      c.suffix = raw.slice(i + c.text.length, i + c.text.length + 40);
+      c.prefix = raw.slice(Math.max(0, i - 80), i);
+      c.suffix = raw.slice(i + c.text.length, i + c.text.length + 80);
       cursor = i + c.text.length;
     } else {
       c.prefix = "";
@@ -362,68 +443,80 @@ async function startSession({ text, voice, speed = 1.0, dialogueVoice = null }) 
     }
   }
 
-  const gen = ++sessionGen;
-  setSession({ chunks, speed, idx: 0, gen });
+  setSession({ chunks, speed, idx: 0 });
   _status("playing");
   _broadcast("start", { totalChunks: chunks.length });
-  await playLoop(gen);
+  await playLoop();
 }
 
-async function playLoop(myGen) {
+async function playLoop() {
   const tts = ttsInstance;
   resetSchedule();
 
-  while (session && session.gen === myGen && session.idx < session.chunks.length) {
+  while (session && session.idx < session.chunks.length) {
+    iterCtrl = new AbortController();
+    const signal = iterCtrl.signal;
+
     const i = session.idx;
     const { text: displayText, voice, prefix = "", suffix = "" } = session.chunks[i];
     const ttsText = cleanText(displayText);
 
     let audio;
+    const genT0 = performance.now();
     try {
-      audio = await tts.generate(ttsText || displayText, { voice, speed: session.speed });
+      audio = await generateWithAbort({ text: ttsText || displayText, voice }, signal);
     } catch (e) {
+      if (e.name === "AbortError") {
+        // Skip/stop fired during generation — loop will pick up the new idx.
+        continue;
+      }
       _relay("ERROR:", "generate failed:", String(e));
-      if (session?.gen === myGen) session.idx++;
+      session.idx++;
       continue;
     }
-    if (!session || session.gen !== myGen || session.idx !== i) continue;
+    if (!session || signal.aborted) continue;
     try { await getCtx().resume(); } catch {}
 
     const durationMs = Math.round((audio.audio.length / audio.sampling_rate) * 1000);
+    const genMs = Math.round(performance.now() - genT0);
+    _relay(`[kokoro] chunk ${i + 1}/${session.chunks.length} voice=${voice} gen=${genMs}ms play=${durationMs}ms len=${displayText.length}`);
 
-    // Broadcast NOW so the widget/highlight update as soon as audio is queued,
-    // not after the chunk finishes playing.
+    // Broadcast NOW so the widget/highlight update as soon as audio is queued.
     _broadcast("chunk", { text: displayText, prefix, suffix, index: i, total: session.chunks.length, durationMs, voice });
 
     // Schedule the audio on the AudioContext clock, then sleep ~chunk duration.
-    // The sleep is cancellable so skip/stop don't get stuck waiting it out.
     scheduleAudio(audio.audio, audio.sampling_rate);
-    const waitMs = Math.max(0, durationMs - 30);
-    await cancellableSleep(waitMs);
+    // Sleep until ~1.5s before this chunk ends so the next chunk's generation
+    // can overlap with playback. On slower machines Kokoro needs more headroom.
+    const waitMs = Math.max(150, durationMs - 1500);
+    try {
+      await sleepWithSignal(waitMs, signal);
+    } catch (e) {
+      if (e.name === "AbortError") continue;
+    }
 
-    if (!session || session.gen !== myGen) return;
-    if (session.idx === i) session.idx++;
+    if (!session || signal.aborted) continue;
+    session.idx++;
   }
+
   // After last chunk is queued, wait for its actual end before signalling done.
-  while (scheduledSources.size > 0 && session && session.gen === myGen) {
-    await cancellableSleep(50);
+  while (scheduledSources.size > 0 && session) {
+    await new Promise((r) => setTimeout(r, 50));
   }
-  if (!session || session.gen !== myGen) return;
-  if (session && session.gen === myGen) {
-    setSession(null);
-    _broadcast("done", {});
-    _status("idle");
-  }
+  if (!session) return;
+  setSession(null);
+  _broadcast("done", {});
+  _status("idle");
 }
 
 async function stopSession() {
   if (session) {
-    sessionGen++;
     setSession(null);
     _broadcast("stopped", {});
   }
   resetSchedule();
-  wakeLoop();
+  abortIter();
+  stopAudioKeepalive();
   try { speechSynthesis.cancel(); } catch {}
   _status("idle");
 }
@@ -434,7 +527,7 @@ function skip(delta) {
   if (next === session.idx) return;
   session.idx = next;
   resetSchedule();
-  wakeLoop();
+  abortIter();
 }
 
 function jump(idx) {
@@ -442,7 +535,7 @@ function jump(idx) {
   const target = Math.max(0, Math.min(session.chunks.length - 1, idx));
   session.idx = target;
   resetSchedule();
-  wakeLoop();
+  abortIter();
 }
 
 async function pause() {

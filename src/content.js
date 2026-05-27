@@ -125,7 +125,7 @@ function locateOffset(nodes, absIdx) {
   for (let i = 0; i < nodes.length; i++) {
     const m = nodes[i];
     const next = i + 1 < nodes.length ? nodes[i + 1].start : Infinity;
-    if (absIdx >= m.start && absIdx <= next) {
+    if (absIdx >= m.start && absIdx < next) {
       const normOffset = absIdx - m.start;
       const raw = m.raw;
       let normSeen = 0, rawOffset = 0, prev = false;
@@ -141,10 +141,13 @@ function locateOffset(nodes, absIdx) {
   return { node: last.node, offset: last.raw.length };
 }
 
-// Normalize text for tolerant matching — must mirror offscreen's cleanText
-// well enough that the chunk we receive matches what's in the DOM regardless
-// of smart quotes, em-dashes, footnote markers, etc.
+// Normalize text for tolerant matching — must mirror what the DOM walker does
+// exactly so the needle and haystack are comparable.
 function normalizeForMatch(s) {
+  return normalizeText(s).trim();
+}
+
+function normalizeText(s) {
   return s
     .replace(/[‘’]/g, "'")
     .replace(/[“”]/g, '"')
@@ -154,8 +157,7 @@ function normalizeForMatch(s) {
     .replace(/\[\d{1,3}\]/g, " ")
     .replace(/\[(?:citation needed|sic|edit|note|ref)\]/gi, " ")
     .replace(/\s+/g, " ")
-    .toLowerCase()
-    .trim();
+    .toLowerCase();
 }
 
 // Build a fresh text index every time we need to highlight a sentence.
@@ -177,12 +179,13 @@ function buildDocIndex(root) {
   let concat = "";
   let n;
   while ((n = walker.nextNode())) {
+    const norm = normalizeText(n.nodeValue);
     nodes.push({ node: n, start: concat.length, raw: n.nodeValue });
-    let v = n.nodeValue.replace(/\s+/g, " ");
-    v = v.replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/[—–]/g, ",").replace(/…/g, ".");
-    v = v.replace(/[•·●◦▪►▸→⇒]/g, " ");
-    v = v.toLowerCase();
-    concat += v;
+    // Add a space between nodes only when neither side already has whitespace.
+    // This prevents double spaces from adjacent text nodes while still inserting
+    // a separator across block-level boundaries (paragraphs, divs, etc.).
+    if (concat && !/\s$/.test(concat) && !/^\s/.test(norm)) concat += " ";
+    concat += norm;
   }
   return { nodes, concat };
 }
@@ -192,12 +195,12 @@ function buildDocIndex(root) {
 function anchorScore(concat, idx, len, normPrefix, normSuffix) {
   let s = 0;
   if (normPrefix) {
-    const want = normPrefix.slice(-24);
+    const want = normPrefix.slice(-60);
     const have = concat.slice(Math.max(0, idx - want.length), idx);
     s += commonTailLen(have, want);
   }
   if (normSuffix) {
-    const want = normSuffix.slice(0, 24);
+    const want = normSuffix.slice(0, 60);
     const have = concat.slice(idx + len, idx + len + want.length);
     s += commonHeadLen(have, want);
   }
@@ -222,7 +225,7 @@ function findRangeForText(needle, root = document.body, opts = {}) {
   if (!needle || !root) return null;
   const target = normalizeForMatch(needle);
   if (!target) return null;
-  const { prefix = "", suffix = "" } = opts;
+  const { prefix = "", suffix = "", preferNear = -1 } = opts;
   const normPrefix = prefix ? normalizeForMatch(prefix) : "";
   const normSuffix = suffix ? normalizeForMatch(suffix) : "";
 
@@ -247,6 +250,9 @@ function findRangeForText(needle, root = document.body, opts = {}) {
     for (const p of positions) {
       const sc = anchorScore(concat, p, target.length, normPrefix, normSuffix);
       if (sc > bestScore) { bestScore = sc; best = p; }
+      else if (sc === bestScore && bestScore >= 0 && preferNear >= 0) {
+        if (Math.abs(p - preferNear) < Math.abs(best - preferNear)) best = p;
+      }
     }
     chosen = best;
   }
@@ -278,6 +284,9 @@ function findRangeForText(needle, root = document.body, opts = {}) {
     for (const p of candidates) {
       const sc = anchorScore(concat, p, slice.length, normPrefix, normSuffix);
       if (sc > bestScore) { bestScore = sc; best = p; }
+      else if (sc === bestScore && bestScore >= 0 && preferNear >= 0) {
+        if (Math.abs(p - preferNear) < Math.abs(best - preferNear)) best = p;
+      }
     }
     try {
       const s = locateOffset(nodes, best);
@@ -409,8 +418,9 @@ function highlightSentence(text, durationMs = 0, prefix = "", suffix = "") {
   sentenceHighlight.clear();
   wordHighlight?.clear();
   if (karaokeRaf) { cancelAnimationFrame(karaokeRaf); karaokeRaf = null; }
-  const found = findRangeForText(text, lastReadRoot || document.body, { prefix, suffix });
+  const found = findRangeForText(text, lastReadRoot || document.body, { prefix, suffix, preferNear: lastHighlightPos });
   if (!found) return false;
+  lastHighlightPos = found.textStart;
   sentenceHighlight.add(found.range);
   maybeScrollTo(found.range);
   const words = text.split(/\s+/).filter(Boolean);
@@ -418,11 +428,93 @@ function highlightSentence(text, durationMs = 0, prefix = "", suffix = "") {
   return true;
 }
 
-// ---------- Video PiP ----------
+// ---------- PiP (Document PiP primary, canvas-video fallback) ----------
+let pipWindow = null;           // Document Picture-in-Picture window
 let canvas = null, ctx = null, video = null, stream = null, drawTimer = null;
 let currentText = "Loading…", currentMeta = "Kokoro Reader";
 let currentIndex = 0, currentTotal = 0, isPipPaused = false, pulsePhase = 0;
 
+// ---- Document PiP (Chrome 116+) ----
+async function openDocumentPiP() {
+  if (!window.documentPictureInPicture) return false;
+  if (documentPictureInPicture.window) {
+    pipWindow = documentPictureInPicture.window;
+    pipWindow.addEventListener("pagehide", () => {
+      pipWindow = null;
+      chrome.runtime.sendMessage({ target: "background", type: "pip-closed" }).catch(()=>{});
+    }, { once: true });
+    return true; // already open
+  }
+  try {
+    pipWindow = await documentPictureInPicture.requestWindow({
+      width: 480, height: 280, disallowReturnToOpener: false,
+    });
+    const doc = pipWindow.document;
+    doc.body.innerHTML = `
+      <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+               background: #0b1220; color: #f1f5f9; padding: 20px; height: 100vh;
+               display: flex; flex-direction: column; overflow: hidden; }
+        .status { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; }
+        .dot { width: 6px; height: 6px; border-radius: 50%; background: #22c55e; transition: background .2s; }
+        .dot.paused { background: #f59e0b; }
+        .meta { font-size: 11px; color: #94a3b8; text-transform: uppercase; letter-spacing: .06em; margin-bottom: 8px; }
+        .text { font-size: 18px; line-height: 1.5; flex: 1; overflow: hidden;
+                display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; }
+        .bar { height: 4px; background: rgba(255,255,255,0.08); border-radius: 2px; margin-top: 12px; overflow: hidden; }
+        .bar-fill { height: 100%; background: linear-gradient(90deg,#2563eb,#7c3aed); border-radius: 2px; transition: width .2s; }
+        .controls { display: flex; gap: 8px; margin-top: 12px; justify-content: center; }
+        button { background: rgba(255,255,255,0.08); border: none; color: #f1f5f9;
+                 width: 32px; height: 32px; border-radius: 50%; cursor: pointer; font-size: 14px; }
+        button:hover { background: rgba(255,255,255,0.15); }
+      </style>
+      <div class="status"><div class="dot" id="pip-dot"></div><span id="pip-status">Reading</span></div>
+      <div class="meta" id="pip-meta">Kokoro Reader</div>
+      <div class="text" id="pip-text">Loading…</div>
+      <div class="bar"><div class="bar-fill" id="pip-bar" style="width:0%"></div></div>
+      <div class="controls">
+        <button id="pip-prev" title="Previous">⏮</button>
+        <button id="pip-pause" title="Pause">⏸</button>
+        <button id="pip-next" title="Next">⏭</button>
+        <button id="pip-stop" title="Stop" style="background:rgba(239,68,68,0.6)">✕</button>
+      </div>
+    `;
+    doc.getElementById("pip-prev").onclick = () => chrome.runtime.sendMessage({ target: "background", type: "skip", payload: { delta: -1 } }).catch(()=>{});
+    doc.getElementById("pip-pause").onclick = () => chrome.runtime.sendMessage({ target: "background", type: "toggle-pause" }).catch(()=>{});
+    doc.getElementById("pip-next").onclick = () => chrome.runtime.sendMessage({ target: "background", type: "skip", payload: { delta: 1 } }).catch(()=>{});
+    doc.getElementById("pip-stop").onclick = () => chrome.runtime.sendMessage({ target: "background", type: "stop" }).catch(()=>{});
+    pipWindow.addEventListener("pagehide", () => {
+      pipWindow = null;
+      chrome.runtime.sendMessage({ target: "background", type: "pip-closed" }).catch(()=>{});
+    });
+    updateDocumentPiP();
+    chrome.runtime.sendMessage({ target: "background", type: "pip-opened" }).catch(()=>{});
+    return true;
+  } catch (e) {
+    console.warn("[kokoro] Document PiP failed:", e);
+    return false;
+  }
+}
+
+function updateDocumentPiP() {
+  if (!pipWindow) return;
+  try {
+    const doc = pipWindow.document;
+  const dot = doc.getElementById("pip-dot");
+  const statusEl = doc.getElementById("pip-status");
+  const textEl = doc.getElementById("pip-text");
+  const metaEl = doc.getElementById("pip-meta");
+  const bar = doc.getElementById("pip-bar");
+  if (isPipPaused) { statusEl.textContent = "Paused"; dot.classList.add("paused"); }
+  else { statusEl.textContent = currentTotal ? "Reading" : "Standby"; dot.classList.remove("paused"); }
+  textEl.textContent = currentText || "";
+  metaEl.textContent = currentTotal ? `${currentIndex + 1} / ${currentTotal}` : "Kokoro Reader";
+    bar.style.width = currentTotal ? `${((currentIndex + 1) / currentTotal) * 100}%` : "0%";
+  } catch { pipWindow = null; }
+}
+
+// ---- Canvas-video PiP (fallback) ----
 function ensureVideoStack() {
   if (canvas) return;
   const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -430,7 +522,6 @@ function ensureVideoStack() {
   canvas.width = 720 * dpr; canvas.height = 420 * dpr;
   ctx = canvas.getContext("2d");
   ctx.scale(dpr, dpr);
-  // Logical dimensions used by drawFrame
   canvas._logicalW = 720;
   canvas._logicalH = 420;
   video = document.createElement("video");
@@ -512,38 +603,50 @@ function drawFrame() {
 function startDrawLoop() { if (!drawTimer) drawTimer = setInterval(drawFrame, 100); }
 function stopDrawLoop() { if (drawTimer) { clearInterval(drawTimer); drawTimer = null; } }
 
-async function openMiniPlayer() {
+async function openCanvasPiP() {
   ensureVideoStack(); drawFrame(); startDrawLoop();
   try { await video.play(); } catch {}
   if (document.pictureInPictureElement === video) return;
   try {
     await video.requestPictureInPicture();
-    chrome.runtime.sendMessage({ target: "background", type: "pip-opened" }).catch(() => {});
-    if ("mediaSession" in navigator) {
-      navigator.mediaSession.metadata = new MediaMetadata({ title: "Kokoro Reader", artist: "Reading aloud" });
-      navigator.mediaSession.setActionHandler("pause", () => chrome.runtime.sendMessage({ target: "background", type: "toggle-pause" }).catch(()=>{}));
-      navigator.mediaSession.setActionHandler("play", () => chrome.runtime.sendMessage({ target: "background", type: "toggle-pause" }).catch(()=>{}));
-      navigator.mediaSession.setActionHandler("stop", () => chrome.runtime.sendMessage({ target: "background", type: "stop" }).catch(()=>{}));
-      navigator.mediaSession.setActionHandler("previoustrack", () => chrome.runtime.sendMessage({ target: "background", type: "skip", payload: { delta: -1 } }).catch(()=>{}));
-      navigator.mediaSession.setActionHandler("nexttrack", () => chrome.runtime.sendMessage({ target: "background", type: "skip", payload: { delta: 1 } }).catch(()=>{}));
-    }
+    chrome.runtime.sendMessage({ target: "background", type: "pip-opened" }).catch(()=>{});
     video.addEventListener("leavepictureinpicture", () => {
       stopDrawLoop();
-      // Free the MediaStream tracks and video element so the page doesn't keep
-      // emitting frames in the background.
       try { stream?.getTracks().forEach((t) => t.stop()); } catch {}
       try { video.srcObject = null; } catch {}
       try { video.remove(); } catch {}
       canvas = null; ctx = null; video = null; stream = null;
-      chrome.runtime.sendMessage({ target: "background", type: "pip-closed" }).catch(() => {});
+      chrome.runtime.sendMessage({ target: "background", type: "pip-closed" }).catch(()=>{});
     }, { once: true });
   } catch (e) {
-    console.warn("[kokoro] PiP failed:", e?.message || e);
+    console.warn("[kokoro] Canvas PiP failed:", e?.message || e);
     setWidgetMeta("PiP unavailable");
     setWidgetText("Click the page first, then press ⌥⇧M");
     showWidget();
     setTimeout(() => hideWidget(), 3500);
   }
+}
+
+async function openMiniPlayer() {
+  // Set up OS media controls once
+  if ("mediaSession" in navigator) {
+    navigator.mediaSession.metadata = new MediaMetadata({ title: "Kokoro Reader", artist: "Reading aloud" });
+    navigator.mediaSession.setActionHandler("pause", () => chrome.runtime.sendMessage({ target: "background", type: "toggle-pause" }).catch(()=>{}));
+    navigator.mediaSession.setActionHandler("play", () => chrome.runtime.sendMessage({ target: "background", type: "toggle-pause" }).catch(()=>{}));
+    navigator.mediaSession.setActionHandler("stop", () => chrome.runtime.sendMessage({ target: "background", type: "stop" }).catch(()=>{}));
+    navigator.mediaSession.setActionHandler("previoustrack", () => chrome.runtime.sendMessage({ target: "background", type: "skip", payload: { delta: -1 } }).catch(()=>{}));
+    navigator.mediaSession.setActionHandler("nexttrack", () => chrome.runtime.sendMessage({ target: "background", type: "skip", payload: { delta: 1 } }).catch(()=>{}));
+  }
+  // Try Document PiP first (real DOM, no canvas-stream fragility)
+  const ok = await openDocumentPiP();
+  if (ok) return;
+  // Fallback to canvas→video for older Chrome
+  await openCanvasPiP();
+}
+
+function updatePlayer() {
+  if (pipWindow) updateDocumentPiP();
+  if (ctx) drawFrame();
 }
 
 // ---------- Reader mode / main-content extraction ----------
@@ -586,6 +689,8 @@ function extractMainContent() {
 let continuousMode = false;
 let lastReadRoot = null; // element used for last reading (for highlight scoping & next-paragraph detection)
 let lastReadText = "";
+let lastSelectionRoot = null;
+let lastHighlightPos = -1;
 
 function nextParagraphAfter(text, root) {
   // textContent is cheaper than innerText (no layout). Match on a short suffix.
@@ -636,6 +741,21 @@ function readSelectionOrMain() {
   if (body) { lastReadRoot = document.body; startRead(body); }
 }
 
+// Track selection root proactively so right-click / context-menu reads still
+// know which DOM subtree to search, even if the selection is cleared before
+// the offscreen doc's async start broadcast arrives back.
+document.addEventListener("selectionchange", () => {
+  try {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && sel.toString().trim().length > 10) {
+      const r = sel.getRangeAt(0);
+      lastSelectionRoot = r.commonAncestorContainer.nodeType === 1
+        ? r.commonAncestorContainer
+        : r.commonAncestorContainer.parentElement;
+    }
+  } catch {}
+});
+
 // ---------- Keyboard ----------
 document.addEventListener("keydown", (e) => {
   if (!e.altKey || !e.shiftKey) return;
@@ -675,7 +795,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     const { text, index, total, durationMs, prefix, suffix } = msg.payload;
     console.log(`[kokoro] chunk ${index + 1}/${total}: "${text.slice(0, 60)}…"`);
     currentText = text; currentIndex = index; currentTotal = total; isPipPaused = false;
-    drawFrame();
+    updatePlayer();
     setWidgetMeta(`${index + 1} / ${total}`);
     setWidgetText(text);
     setWidgetPaused(false);
@@ -684,14 +804,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!found) console.warn("[kokoro] no DOM match for chunk", index + 1);
   } else if (msg.type === "start") {
     currentTotal = msg.payload.totalChunks; currentIndex = 0; isPipPaused = false;
-    drawFrame();
+    lastHighlightPos = -1;
+    updatePlayer();
     setWidgetMeta("Reading…");
     showWidget();
     // If lastReadRoot wasn't set by our own keyboard path (e.g. right-click read),
-    // derive it from the current selection so highlights search the right subtree.
+    // use the proactively-cached selection root, or fall back to deriving it
+    // from the (possibly stale) current selection.
+    if (!lastReadRoot && lastSelectionRoot) lastReadRoot = lastSelectionRoot;
     try {
       const sel = window.getSelection();
-      if (sel && sel.rangeCount > 0) {
+      if (sel && sel.rangeCount > 0 && !lastReadRoot) {
         const r = sel.getRangeAt(0);
         const root = r.commonAncestorContainer.nodeType === 1
           ? r.commonAncestorContainer
@@ -702,12 +825,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     // Clear the browser's blue selection so it doesn't sit on top of our
     // yellow ::highlight overlay (especially after right-click read aloud).
     try { window.getSelection()?.removeAllRanges(); } catch {}
-  } else if (msg.type === "paused") { isPipPaused = true; setWidgetPaused(true); drawFrame(); }
-  else if (msg.type === "resumed") { isPipPaused = false; setWidgetPaused(false); drawFrame(); }
+  } else if (msg.type === "paused") { isPipPaused = true; setWidgetPaused(true); updatePlayer(); }
+  else if (msg.type === "resumed") { isPipPaused = false; setWidgetPaused(false); updatePlayer(); }
   else if (msg.type === "done") {
     currentText = "Done"; currentTotal = 0; isPipPaused = false;
-    drawFrame();
-    if (!continuousMode) { hideWidget(); clearAllHighlights(); lastActiveParagraph = null; }
+    updatePlayer();
+    if (!continuousMode) { hideWidget(); clearAllHighlights(); lastActiveParagraph = null; lastHighlightPos = -1; }
     if (continuousMode) {
       const next = nextParagraphAfter(lastReadText, lastReadRoot);
       if (next) {
@@ -720,8 +843,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }
   } else if (msg.type === "stopped") {
     currentText = "Stopped"; currentTotal = 0; isPipPaused = false;
-    drawFrame(); hideWidget(); clearAllHighlights();
+    updatePlayer(); hideWidget(); clearAllHighlights();
     lastActiveParagraph = null;
+    lastHighlightPos = -1;
     continuousMode = false;
   }
 });

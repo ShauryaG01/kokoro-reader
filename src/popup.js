@@ -16,7 +16,7 @@ const speedVal = document.getElementById("speed-val");
 function renderSpeed(v) {
   speedVal.textContent = `${Number(v).toFixed(2)}×`;
   // Update slider progress fill
-  const pct = ((Number(v) - 0.5) / (3 - 0.5)) * 100;
+  const pct = ((Number(v) - 0.5) / (2 - 0.5)) * 100;
   speedInput.style.setProperty("--p", `${pct}%`);
 }
 
@@ -25,6 +25,7 @@ voiceSel.value = voice;
 dialogueSel.value = dialogueVoice;
 speedInput.value = speed;
 renderSpeed(speed);
+console.log("[kokoro popup] stored voice:", voice, "dialogueVoice:", dialogueVoice || "(off)", "speed:", speed);
 
 voiceSel.addEventListener("change", () => chrome.storage.local.set({ voice: voiceSel.value }));
 dialogueSel.addEventListener("change", () => chrome.storage.local.set({ dialogueVoice: dialogueSel.value }));
